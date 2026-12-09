@@ -1,0 +1,18 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local configuration and credentials
+.env*
+!.env.example
+cloudflared/*.json
+cloudflared/config.yml
+
+# Local trading state and history
+data/*.json
+
+# Copyrighted source transcript
+PROMPT.txt
