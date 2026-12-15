@@ -9,7 +9,9 @@ services:
     build: ./backend
     container_name: aat-backend
     restart: unless-stopped
-    env_file: .env
+    env_file:
+      - path: .env
+        required: false
     environment:
       AAT_TRADING_MODE: PAPER
       AAT_LIVE_TRADING_ENABLED: "false"
