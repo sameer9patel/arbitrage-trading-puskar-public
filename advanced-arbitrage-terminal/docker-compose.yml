@@ -1,7 +1,8 @@
 # Independent AAT stack — NEVER run this against the Pushkar project.
 # Project name, container names, network, volumes, DB and Redis are all AAT-owned.
 # Host ports 18101/18102 must be verified free on the VPS before deploy
-# (ss -lntp). Bind to localhost; Caddy/Nginx routes public traffic to them.
+# (ss -lntp). Bind to localhost for operator diagnostics; public traffic
+# arrives via the AAT-only Cloudflare Tunnel (profile: tunnel), never via Pushkar Caddy.
 name: advanced-arbitrage-terminal
 
 services:
@@ -15,6 +16,7 @@ services:
     environment:
       AAT_TRADING_MODE: PAPER
       AAT_LIVE_TRADING_ENABLED: "false"
+      AAT_ENV: production
       AAT_DATABASE_URL: postgresql+psycopg://aat:${AAT_DB_PASSWORD:?set AAT_DB_PASSWORD in .env}@aat-postgres:5432/aat
       AAT_REDIS_URL: redis://aat-redis:6379/0
     ports:
@@ -24,6 +26,16 @@ services:
         condition: service_healthy
       aat-redis:
         condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "1.0"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks: [aat-net]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:18101/health')"]
@@ -39,6 +51,16 @@ services:
       # Container port 8080: frontend nginx runs as non-root (see Dockerfile).
       - "127.0.0.1:18102:8080"
     depends_on: [aat-backend]
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks: [aat-net]
 
   aat-postgres:
@@ -51,6 +73,16 @@ services:
       POSTGRES_PASSWORD: "${AAT_DB_PASSWORD:?set AAT_DB_PASSWORD in .env}"
     volumes:
       - aat-pgdata:/var/lib/postgresql/data
+    deploy:
+      resources:
+        limits:
+          memory: 1024M
+          cpus: "1.0"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks: [aat-net]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U aat -d aat"]
@@ -65,12 +97,45 @@ services:
     command: ["redis-server", "--appendonly", "yes"]
     volumes:
       - aat-redisdata:/data
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks: [aat-net]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
       timeout: 3s
       retries: 5
+
+  # AAT-only Cloudflare Tunnel connector. Profile-gated: starts only with
+  # `docker compose -p advanced-arbitrage-terminal --profile tunnel up -d`
+  # once AAT_TUNNEL_TOKEN is set in the VPS .env. Outbound-only; no host
+  # ports; reaches the frontend as aat-frontend:8080 on aat-net only.
+  aat-cloudflared:
+    image: cloudflare/cloudflared:2026.12.0
+    container_name: aat-cloudflared
+    restart: unless-stopped
+    profiles: ["tunnel"]
+    command: tunnel --no-autoupdate run --token ${AAT_TUNNEL_TOKEN:-}
+    depends_on: [aat-frontend]
+    networks: [aat-net]
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          cpus: "0.25"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 volumes:
   aat-pgdata:
