@@ -1,0 +1,121 @@
+name: Deploy production
+
+# Manual, approval-gated production deploy.
+# Setup: docs/DEPLOYMENT_RUNBOOK.md §2 (GitHub Environment "production" + secrets/variables).
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref to deploy (branch, tag or full commit SHA)"
+        required: true
+        default: main
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy to Hetzner VPS
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+    timeout-minutes: 30
+    steps:
+      - name: Checkout (workflow revision)
+        uses: actions/checkout@v4
+
+      - name: Validate configuration
+        shell: bash
+        env:
+          VPS_HOST: ${{ vars.VPS_HOST }}
+          VPS_USER: ${{ vars.VPS_USER }}
+          DEPLOY_DIR: ${{ vars.DEPLOY_DIR }}
+          HEALTH_URL: ${{ vars.HEALTH_URL }}
+          DEPLOY_SCRIPT: ${{ vars.DEPLOY_SCRIPT }}
+          HAS_KEY: ${{ secrets.VPS_SSH_KEY != '' }}
+          HAS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS != '' }}
+        run: |
+          set -uo pipefail
+          missing=0
+          for name in VPS_HOST VPS_USER DEPLOY_DIR HEALTH_URL DEPLOY_SCRIPT; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Missing variable: $name (set it as a repository or 'production' environment variable)"
+              missing=1
+            fi
+          done
+          if [ "$HAS_KEY" != "true" ]; then
+            echo "::error::Missing secret: VPS_SSH_KEY (set it as a 'production' environment secret)"
+            missing=1
+          fi
+          if [ "$HAS_KNOWN_HOSTS" != "true" ]; then
+            echo "::error::Missing secret: VPS_KNOWN_HOSTS (set it as a 'production' environment secret)"
+            missing=1
+          fi
+          if [ ! -f deploy/scripts/akp_remote_deploy.sh ]; then
+            echo "::error::deploy/scripts/akp_remote_deploy.sh not found on this branch — install the kit first"
+            missing=1
+          fi
+          exit "$missing"
+
+      - name: Configure SSH
+        shell: bash
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 "$HOME/.ssh"
+          printf '%s\n' "$VPS_SSH_KEY" > "$HOME/.ssh/akp_deploy_key"
+          chmod 600 "$HOME/.ssh/akp_deploy_key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$HOME/.ssh/akp_known_hosts"
+          chmod 600 "$HOME/.ssh/akp_known_hosts"
+
+      - name: Run remote deploy (backup -> checkout -> deploy -> health -> auto-rollback)
+        shell: bash
+        env:
+          VPS_HOST: ${{ vars.VPS_HOST }}
+          VPS_PORT: ${{ vars.VPS_PORT }}
+          VPS_USER: ${{ vars.VPS_USER }}
+          DEPLOY_DIR: ${{ vars.DEPLOY_DIR }}
+          DEPLOY_REF: ${{ inputs.ref }}
+          DEPLOY_SCRIPT: ${{ vars.DEPLOY_SCRIPT }}
+          BACKUP_SCRIPT: ${{ vars.BACKUP_SCRIPT }}
+          ENV_FILE: ${{ vars.ENV_FILE }}
+          HEALTH_URL: ${{ vars.HEALTH_URL }}
+          HEALTH_TIMEOUT: ${{ vars.HEALTH_TIMEOUT }}
+          PROJECT_NAME: ${{ github.event.repository.name }}
+        run: |
+          set -euo pipefail
+          port="${VPS_PORT:-22}"
+          ssh_opts=(
+            -i "$HOME/.ssh/akp_deploy_key" -p "$port"
+            -o BatchMode=yes -o IdentitiesOnly=yes
+            -o UserKnownHostsFile="$HOME/.ssh/akp_known_hosts"
+            -o StrictHostKeyChecking=yes
+            -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4
+          )
+          # Build the remote environment block, then stream it together with the
+          # wrapper script over stdin: nothing is written to disk on the VPS.
+          {
+            printf 'DEPLOY_DIR=%q\n' "$DEPLOY_DIR"
+            printf 'DEPLOY_REF=%q\n' "$DEPLOY_REF"
+            printf 'DEPLOY_SCRIPT=%q\n' "$DEPLOY_SCRIPT"
+            printf 'BACKUP_SCRIPT=%q\n' "${BACKUP_SCRIPT:-}"
+            printf 'ENV_FILE=%q\n' "${ENV_FILE:-}"
+            printf 'HEALTH_URL=%q\n' "$HEALTH_URL"
+            printf 'HEALTH_TIMEOUT=%q\n' "${HEALTH_TIMEOUT:-90}"
+            printf 'DEPLOY_PROJECT=%q\n' "$PROJECT_NAME"
+            printf 'ROLLBACK_MODE=0\n'
+            cat deploy/scripts/akp_remote_deploy.sh
+          } | ssh "${ssh_opts[@]}" "$VPS_USER@$VPS_HOST" "bash -s"
+
+      - name: Clean up runner credentials
+        if: always()
+        shell: bash
+        run: rm -f "$HOME/.ssh/akp_deploy_key" "$HOME/.ssh/akp_known_hosts"
