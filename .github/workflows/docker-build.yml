@@ -1,0 +1,73 @@
+name: Docker build
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build Docker images (no push)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Discover Dockerfiles
+        id: discover
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t dfs < <(find . -maxdepth 3 -type f \( -iname 'Dockerfile' -o -iname 'Dockerfile.*' -o -iname '*.Dockerfile' \) -not -path './node_modules/*' -not -path '*/node_modules/*' -not -path './.git/*' | sort)
+          {
+            echo "files<<AKP_EOF"
+            for f in "${dfs[@]}"; do
+              rel="${f#./}"
+              dir="$(dirname "$rel")"
+              case "$dir" in
+                .|deploy|docker) ctx="." ;;
+                *) ctx="$dir" ;;
+              esac
+              echo "${rel}|${ctx}"
+            done
+            echo "AKP_EOF"
+          } >> "$GITHUB_OUTPUT"
+          echo "Detected ${#dfs[@]} Dockerfile(s)"
+
+      - name: No Dockerfiles
+        if: steps.discover.outputs.files == ''
+        shell: bash
+        run: |
+          echo "- docker-build: no Dockerfiles detected — skipped" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build images
+        if: steps.discover.outputs.files != ''
+        shell: bash
+        env:
+          FILES: ${{ steps.discover.outputs.files }}
+        run: |
+          set -euo pipefail
+          i=0
+          fail=0
+          while IFS='|' read -r df ctx; do
+            [ -z "$df" ] && continue
+            i=$((i + 1))
+            tag="ci-check-${i}:local"
+            echo "::group::docker build -f $df $ctx"
+            if docker build -t "$tag" -f "$df" "$ctx"; then
+              echo "- docker-build: PASS \`$df\` (context \`$ctx\`)" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "- docker-build: FAIL \`$df\` (context \`$ctx\`)" >> "$GITHUB_STEP_SUMMARY"
+              fail=1
+            fi
+            echo "::endgroup::"
+            docker image rm "$tag" >/dev/null 2>&1 || true
+          done <<< "$FILES"
+          exit "$fail"

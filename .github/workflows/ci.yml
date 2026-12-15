@@ -1,0 +1,472 @@
+# AKP Hybrid AI Development & Deployment System — continuous integration.
+#
+# Runs on every pull request, on pushes to main or master, and on demand.
+# Jobs (the check names are the job ids, so branch protection can require them):
+#   secret-guard   — tracked credential files and obvious token literals
+#   python-tests   — pytest for backend/tests and/or tests (skipped if none)
+#   frontend-build — production build (skipped if no build script)
+#   docker-config  — `docker compose config -q` on repository compose files
+#   test-report    — always runs; summarises every job and fails if any failed
+#
+# See docs/TESTING.md in the AKP workflow kit for what each job does and how to
+# read the report. Do not add write permissions or secrets to this workflow.
+
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  secret-guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Scan tracked files for credentials
+        shell: bash
+        run: |
+          set -uo pipefail
+          {
+            echo "### secret-guard"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          fail=0
+
+          # 1. Credential files tracked in git (names only — never print contents).
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            echo "::error::Tracked credential file: $f"
+            echo "- FAIL: tracked credential file \`$f\`" >> "$GITHUB_STEP_SUMMARY"
+            fail=1
+          done < <(git ls-files | grep -Ei '(^|/)\.env($|\.)' | grep -Eiv '\.(example|sample|template)$' || true)
+
+          # 2. Private keys and keystores tracked in git (names only).
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            echo "::error::Tracked key or keystore file: $f"
+            echo "- FAIL: tracked key or keystore file \`$f\`" >> "$GITHUB_STEP_SUMMARY"
+            fail=1
+          done < <(git ls-files | grep -Ei '(^|/)(id_rsa|id_dsa|id_ecdsa|id_ed25519)(\.|$)|\.(pem|key|p12|pfx|jks|keystore)$' || true)
+
+          # 3. Obvious token literals in tracked text files (file names only).
+          #    ci.yml itself is excluded so the patterns below do not match themselves.
+          labels=(
+            "private key block"
+            "GitHub token"
+            "GitHub fine-grained token"
+            "AWS access key id"
+            "Slack token"
+            "Anthropic API key"
+            "Stripe live key"
+          )
+          patterns=(
+            '-----BEGIN ([A-Z]+ )?PRIVATE KEY-----'
+            'gh[pousr]_[A-Za-z0-9]{36}'
+            'github_pat_[A-Za-z0-9_]{22,}'
+            'AKIA[0-9A-Z]{16}'
+            'xox[baprs]-[A-Za-z0-9-]{10,}'
+            'sk-ant-api[0-9A-Za-z_-]{20,}'
+            'sk_live_[0-9a-zA-Z]{24,}'
+          )
+          for i in "${!patterns[@]}"; do
+            hits=$(git grep -I -l -E -e "${patterns[$i]}" -- . ':(exclude).github/workflows/ci.yml' 2>/dev/null || true)
+            while IFS= read -r f; do
+              [ -n "$f" ] || continue
+              echo "::error file=$f::Possible ${labels[$i]} committed. Remove it, rotate the credential, and see docs/SECURITY.md."
+              echo "- FAIL: possible ${labels[$i]} in \`$f\`" >> "$GITHUB_STEP_SUMMARY"
+              fail=1
+            done <<< "$hits"
+          done
+
+          if [ "$fail" -eq 0 ]; then
+            echo "- PASS: no tracked credential files or token literals found." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          {
+            echo
+            echo "Remove the file or secret, rotate the credential if it was ever pushed, and see \`docs/SECURITY.md\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+
+  python-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Detect pytest targets
+        id: detect
+        shell: bash
+        run: |
+          set -uo pipefail
+          {
+            echo "### python-tests"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          has_py_tests() {
+            [ -d "$1" ] && [ -n "$(find "$1" -type f \( -name 'test_*.py' -o -name '*_test.py' \) -not -path '*/node_modules/*' -not -path '*/.venv/*' -not -path '*/venv/*' -print -quit 2>/dev/null)" ]
+          }
+
+          # Each entry is "<working dir>|<pytest target>". Running from the
+          # target's parent directory keeps package imports such as
+          # `from app...` working exactly like the documented local command
+          # (`cd backend && python -m pytest tests -q`).
+          targets=""
+          if has_py_tests backend/tests; then
+            targets="${targets}backend|tests"$'\n'
+          fi
+          if has_py_tests tests; then
+            targets="${targets}.|tests"$'\n'
+          fi
+          # Only when no tests directory was found: honour a root pytest config.
+          if [ -z "$targets" ] && grep -Eqs '^\[(pytest|tool:pytest)\]|^\[tool\.pytest' pytest.ini pyproject.toml setup.cfg tox.ini; then
+            targets=".|"$'\n'
+          fi
+
+          req=""
+          for candidate in requirements.txt backend/requirements.txt requirements-dev.txt backend/requirements-dev.txt; do
+            if [ -f "$candidate" ]; then
+              req="$candidate"
+              break
+            fi
+          done
+          echo "requirements=$req" >> "$GITHUB_OUTPUT"
+
+          if [ -n "$targets" ]; then
+            echo "ran=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "targets<<AKP_TARGETS"
+              printf '%s' "$targets"
+              echo "AKP_TARGETS"
+            } >> "$GITHUB_OUTPUT"
+            echo "- Detected pytest targets:" >> "$GITHUB_STEP_SUMMARY"
+            while IFS='|' read -r dir target; do
+              [ -n "$dir" ] || continue
+              if [ -n "$target" ]; then
+                echo "  - \`$target\` run from \`$dir/\`" >> "$GITHUB_STEP_SUMMARY"
+              else
+                echo "  - repo root pytest config (run from \`$dir/\`)" >> "$GITHUB_STEP_SUMMARY"
+              fi
+            done <<< "$targets"
+            echo "- Requirements file: \`${req:-none found}\`" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "ran=false" >> "$GITHUB_OUTPUT"
+            echo "- skipped: no \`backend/tests\`, \`tests\` or root pytest config detected." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Set up Python
+        if: steps.detect.outputs.ran == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        if: steps.detect.outputs.ran == 'true'
+        env:
+          REQ: ${{ steps.detect.outputs.requirements }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          if [ -n "$REQ" ]; then
+            python -m pip install -r "$REQ"
+          fi
+          python -m pip install pytest
+
+      - name: Run pytest
+        if: steps.detect.outputs.ran == 'true'
+        env:
+          TARGETS: ${{ steps.detect.outputs.targets }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          rc=0
+          while IFS='|' read -r dir target; do
+            [ -n "$dir" ] || continue
+            slug="$(echo "$dir" | tr '/.' '__')"
+            report="$GITHUB_WORKSPACE/pytest-report-${slug}.xml"
+            echo "::group::pytest from $dir (target: ${target:-<root config>})"
+            if [ -n "$target" ]; then
+              ( cd "$GITHUB_WORKSPACE/$dir" && python -m pytest -q --junitxml="$report" "$target" )
+            else
+              ( cd "$GITHUB_WORKSPACE/$dir" && python -m pytest -q --junitxml="$report" )
+            fi
+            step_rc=$?
+            echo "::endgroup::"
+            if [ "$step_rc" -eq 5 ]; then
+              echo "- FAIL: pytest collected no tests in \`$dir/\` (exit 5)." >> "$GITHUB_STEP_SUMMARY"
+            elif [ "$step_rc" -ne 0 ]; then
+              echo "- FAIL: pytest exited $step_rc in \`$dir/\`." >> "$GITHUB_STEP_SUMMARY"
+            fi
+            if [ "$step_rc" -ne 0 ]; then
+              rc="$step_rc"
+            fi
+          done <<< "$TARGETS"
+          if [ "$rc" -eq 0 ]; then
+            echo "- PASS: pytest exited 0." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$rc"
+
+      - name: Upload pytest report
+        if: always() && steps.detect.outputs.ran == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-report
+          path: pytest-report*.xml
+          if-no-files-found: ignore
+          retention-days: 14
+
+  frontend-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Detect frontend build
+        id: detect
+        shell: bash
+        run: |
+          set -uo pipefail
+          {
+            echo "### frontend-build"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          dir=""
+          for candidate in frontend .; do
+            pkg="$candidate/package.json"
+            [ -f "$pkg" ] || continue
+            if python3 -c 'import json, sys; scripts = (json.load(open(sys.argv[1], encoding="utf-8")).get("scripts") or {}); sys.exit(0 if scripts.get("build") else 1)' "$pkg"; then
+              dir="$candidate"
+              break
+            fi
+          done
+          if [ -n "$dir" ]; then
+            echo "ran=true" >> "$GITHUB_OUTPUT"
+            echo "dir=$dir" >> "$GITHUB_OUTPUT"
+            echo "- Detected a \`build\` script in \`$dir/package.json\`." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "ran=false" >> "$GITHUB_OUTPUT"
+            echo "- skipped: no \`package.json\` with a \`build\` script in \`frontend/\` or repo root." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Set up Node.js
+        if: steps.detect.outputs.ran == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        if: steps.detect.outputs.ran == 'true'
+        working-directory: ${{ steps.detect.outputs.dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Production build
+        if: steps.detect.outputs.ran == 'true'
+        working-directory: ${{ steps.detect.outputs.dir }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          npm run build
+          rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "- PASS: \`npm run build\` succeeded." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "- FAIL: \`npm run build\` exited $rc." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$rc"
+
+  docker-config:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate compose files
+        shell: bash
+        run: |
+          set -uo pipefail
+          {
+            echo "### docker-config"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          mapfile -t files < <(find . -maxdepth 3 -type f \( -iname 'docker-compose*.yml' -o -iname 'docker-compose*.yaml' -o -iname 'compose*.yml' -o -iname 'compose*.yaml' \) -not -path './node_modules/*' -not -path '*/node_modules/*' -not -path './.git/*' | sort)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "- skipped: no compose files found (depth <= 3)." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          fail=0
+          for f in "${files[@]}"; do
+            dir="$(dirname "$f")"
+            args=(-f "$f")
+            note=""
+            for example in "$dir/.env.example" "$dir/.env.sample" "$dir/.env.template" ".env.example" ".env.sample" ".env.template"; do
+              if [ -f "$example" ]; then
+                args=(--env-file "$example" -f "$f")
+                note=" (env file: $example)"
+                break
+              fi
+            done
+            echo "::group::docker compose -f $f config -q"
+            if out=$(docker compose "${args[@]}" config -q 2>&1); then
+              echo "PASS: $f${note}"
+              echo "- PASS: \`$f\`${note}" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "FAIL: $f${note}"
+              echo "- FAIL: \`$f\`${note}" >> "$GITHUB_STEP_SUMMARY"
+              printf '%s\n' "$out"
+              fail=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "$fail"
+
+  dependency-audit:
+    # Audit MEDIUM 2: pinned Python deps (pip-audit) + locked npm deps
+    # (npm audit). Fails the build on any known vulnerability at or
+    # above moderate severity; results are never suppressed.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Audit Python dependencies (pip-audit)
+        shell: bash
+        run: |
+          set -uo pipefail
+          {
+            echo "### dependency-audit"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -f advanced-arbitrage-terminal/backend/requirements.txt ]; then
+            python3 -m pip install --user pip-audit
+            python3 -m pip_audit -r advanced-arbitrage-terminal/backend/requirements.txt 2>&1 | tee pip-audit.txt
+            # pip-audit exits non-zero when vulnerabilities are found; surface output.
+            test "${PIPESTATUS[0]}" -eq 0
+          else
+            echo "No AAT requirements.txt found; skipping Python audit."
+          fi
+
+      - name: Audit frontend dependencies (npm audit)
+        shell: bash
+        run: |
+          set -uo pipefail
+          if [ -f advanced-arbitrage-terminal/frontend/package-lock.json ]; then
+            cd advanced-arbitrage-terminal/frontend
+            npm ci --ignore-scripts
+            npm audit --audit-level=moderate 2>&1 | tee npm-audit.txt
+            test "${PIPESTATUS[0]}" -eq 0
+          else
+            echo "No frontend package-lock.json found; skipping npm audit."
+          fi
+
+  test-report:
+    if: always()
+    needs: [secret-guard, python-tests, frontend-build, docker-config, dependency-audit]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Download pytest report
+        if: needs.python-tests.result == 'success'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: pytest-report
+          path: artifacts
+
+      - name: Write test report
+        env:
+          SECRET_GUARD: ${{ needs.secret-guard.result }}
+          PYTHON_TESTS: ${{ needs.python-tests.result }}
+          FRONTEND_BUILD: ${{ needs.frontend-build.result }}
+          DOCKER_CONFIG: ${{ needs.docker-config.result }}
+          DEPENDENCY_AUDIT: ${{ needs.dependency-audit.result }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          overall="PASS"
+          for result in "$SECRET_GUARD" "$PYTHON_TESTS" "$FRONTEND_BUILD" "$DOCKER_CONFIG" "$DEPENDENCY_AUDIT"; do
+            case "$result" in
+              failure|cancelled) overall="FAIL" ;;
+            esac
+          done
+          {
+            echo "## Test report"
+            echo
+            echo "Commit \`${COMMIT_SHA}\` on \`${REF_NAME}\` (event: \`${EVENT_NAME}\`)"
+            echo
+            echo "| Job | Result |"
+            echo "| --- | --- |"
+            echo "| secret-guard | ${SECRET_GUARD} |"
+            echo "| python-tests | ${PYTHON_TESTS} |"
+            echo "| frontend-build | ${FRONTEND_BUILD} |"
+            echo "| docker-config | ${DOCKER_CONFIG} |"
+            echo "| dependency-audit | ${DEPENDENCY_AUDIT} |"
+            echo "| **Overall** | **${overall}** |"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          shopt -s nullglob
+          reports=(artifacts/pytest-report*.xml)
+          if [ "${#reports[@]}" -gt 0 ]; then
+            python3 - "${reports[@]}" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          tests = failures = errors = skipped = 0
+          for path in sys.argv[1:]:
+              try:
+                  root = ET.parse(path).getroot()
+              except Exception as exc:
+                  print(f"- could not parse `{path}`: {exc}")
+                  continue
+              suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+              for suite in suites:
+                  tests += int(suite.get("tests", 0) or 0)
+                  failures += int(suite.get("failures", 0) or 0)
+                  errors += int(suite.get("errors", 0) or 0)
+                  skipped += int(suite.get("skipped", 0) or 0)
+          print(f"- Pytest totals: {tests} tests, {failures} failures, {errors} errors, {skipped} skipped.")
+          PY
+          fi
+          if [ "$overall" = "PASS" ]; then
+            echo "- Overall: PASS — every test gate succeeded or was skipped because nothing applied." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "- Overall: FAIL — see the failing job above. Do not merge or deploy." >> "$GITHUB_STEP_SUMMARY"
+          exit 1
