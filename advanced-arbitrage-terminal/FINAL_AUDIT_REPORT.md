@@ -15,7 +15,7 @@ Each finding below states root cause, exact fix, and the regression test(s) that
 - **Root cause:** `unmatched = leg1.qty - leg2.qty` went negative when leg 1 partially filled and leg 2 filled fully; a hedge for a negative quantity filled 0, and `0 >= negative` passed the hedge check → pair falsely reported `CLOSED_OUT` while the leg-2 exposure remained invisible (no position, no residual record). Reproduced in review: leg1 PARTIAL 0.01, leg2 FILLED 0.1, state CLOSED_OUT, hedge 0, position None.
 - **Fix (`backend/app/oms.py`, rewritten):**
   - Scenario is allowlisted; unknown scenarios raise `ValueError`; non-positive qty rejected.
-  - Matched quantity (`min(leg1, leg2)`) opens a paper position with pro-rated entry fees.
+  - Matched quantity (`min(leg1, leg2)`) opens a paper position carrying the pair's full entry-side fees (see §4 addendum: leg fees + hedge fee, so realized PnL at close = balance delta − funding).
   - Signed residual is hedged by reversing whichever leg **over-filled** (correct market, opposite side, always positive quantity).
   - Pair reaches `COMPLETE`/`CLOSED_OUT` only when `residual_unhedged_qty == 0`; otherwise `ESCALATED` with the residual recorded (also surfaced in `reconcile()["unhedged_pairs"]`).
   - Explicit recovery: `OMS.recover_unmatched()` re-attempts **only** the recorded residual hedge (new hedge order id per attempt, no leg re-execution, no blind retries); no-op unless ESCALATED. New endpoint `POST /api/paper/pairs/{pair_id}/recover`.
@@ -29,9 +29,9 @@ Each finding below states root cause, exact fix, and the regression test(s) that
 - **Fix (`backend/app/main.py`):**
   - Every execution path (`POST /api/paper/orders/pair`) goes through `risk.check_new_trade(...)` — kill switch, daily-loss breaker, exposure/capital/depth/slippage limits — with no bypass parameter.
   - New `POST /api/paper/positions/{id}/close`: first close records `net_pnl_usd` (trading PnL + accrued funding) into the risk state **once**, decrements `open_positions` and `allocated_capital_usd`.
-  - New `POST /api/paper/positions/{id}/funding`: accrues funding on the position; it enters daily PnL at close (documented, no double count).
+  - New `POST /api/paper/positions/{id}/funding`: accrues funding on the position; it enters daily PnL at close (documented, no double count). **Addendum (independent-audit fix):** settlements are now idempotent — `settlement_id` (optional request field; deterministic position+rate+price key derived when omitted) is recorded per position in `PaperAccount._funding_settlements`; a duplicate returns `duplicate: true` with 0.0 and changes neither balance, cumulative funding, nor the close-time daily-PnL credit.
   - ESCALATED pairs add residual unhedged exposure to `risk.unhedged_exposure_usd` (which itself blocks new trades); recovery reduces it.
-- **Tests:** `test_daily_loss_breaker_blocks_api_execution` (−$600 recorded → API pair POST = 403 “Daily loss…”, no position), `test_close_via_api_feeds_daily_pnl_once_and_decrements_counters` — PASS.
+- **Tests:** `test_daily_loss_breaker_blocks_api_execution` (−$600 recorded → API pair POST = 403 “Daily loss…”, no position), `test_close_via_api_feeds_daily_pnl_once_and_decrements_counters` — PASS. Funding idempotency: `test_funding_duplicate_settlement_id_is_ignored`, `test_funding_endpoint_duplicate_request_is_noop` — PASS (duplicate settled twice at unit reproduction before fix: $10.05 credited twice, cumulative $20.10).
 
 ## 3. Scenario-B execution gate — FIXED
 
@@ -44,6 +44,7 @@ Each finding below states root cause, exact fix, and the regression test(s) that
 - **Root cause:** `close_position` had no status guard and used fresh random close-leg ids, so a second call re-simulated both legs and re-booked the full PnL (reproduced in review: balance decremented twice).
 - **Fix (`backend/app/paper.py`):** non-OPEN positions short-circuit (`already_closed: true`, zero PnL, no fills/fees). Close-leg ids are deterministic per position (`close:{position_id}:spot|perp`) so fill-level retries are idempotent too. PnL is now computed on **filled** quantities; incomplete close books only the filled portion and leaves the position `UNMATCHED` (never silently CLOSED).
 - **Tests:** `test_double_close_never_double_books_pnl` (unit) + API-level assertions in `test_close_via_api_feeds_daily_pnl_once_and_decrements_counters` — PASS.
+- **Addendum — entry-fee accounting (independent audit of `d7b95f1`, reproduced defect):** `simulate_leg` tracked fees in `fees_paid_usd` but never deducted them from `balance_usd`, and realized PnL at close subtracted only exit fees — flat-market round trips overstated balance/PnL by the entry fees. **Fix:** every fill deducts its fee from balance exactly once inside `simulate_leg` (the `_orders` idempotency map makes retries free; partial fills charge on filled qty only). `close_position` now books `realized = price_pnl − entry_charge − exit_fees` (entry pro-rated by closed fraction; balance at close moves by price PnL only, since all fees were already cash-deducted at fill time). Invariant pinned by tests: full round trip ⇒ `balance_delta == net_pnl_usd` and `realized_delta == net_pnl_usd − funding`. OMS attributes the full pair leg fees + hedge fee to `position.entry_fees_usd` (residual hedge is part of the same trade), so partial-fill pairs satisfy the same invariant. **Tests:** `test_entry_fees_deducted_from_balance_exactly_once`, `test_partial_fill_fees_charged_once_on_filled_qty_incl_hedge`, `test_round_trip_balance_equals_net_pnl_and_realized_includes_entry_fees` — PASS.
 
 ## 5. Authentication fail-closed — FIXED
 
@@ -72,13 +73,19 @@ Each finding below states root cause, exact fix, and the regression test(s) that
 - **Fix (`backend/app/backtest.py`):** profit factor is `None` (JSON null) when wins exist but losses are zero, `0.0` when there are no wins; `BacktestResult.__post_init__` sanitises every float field to a finite value. Frontend already renders the backtest JSON generically (null-safe).
 - **Tests:** `test_all_winning_backtest_profit_factor_is_null_not_inf`, `test_backtest_api_all_winning_returns_200_json` — PASS.
 
+## 8. Exit-fee pricing — FIXED (addendum, independent-audit defect)
+
+- **Root cause:** `calculations.evaluate()` priced **both** legs' exit fees off `sell_price` (“conservative placeholder” that was never replaced), misstating net profit / break-even / ROI / score whenever spot ≠ perp (quantified in audit: at a 5% perp premium, exit fees $0.8137 reported vs $0.7754 correct). Funding income in Scenario B was likewise priced off the spot sell price instead of the perp price.
+- **Fix (`backend/app/calculations.py`):** exit fees are now `exec_qty × (spot_mid × spot_taker + perp_mid × perp_taker)` — each leg at its **own** market's converged mid reference, independent of scenario direction. Funding/financing now use the perp reference price (sold leg in A, bought leg in B).
+- **Tests:** `test_exit_fees_scenario_a_five_percent_premium` (5% premium; exact expected exit fees, old value explicitly rejected, net identity), `test_exit_fees_scenario_b_perp_discount_and_funding_price` (Scenario B chosen; exact exit fees + funding priced at perp ask) — PASS.
+
 ---
 
-## Test evidence (2026-12-15, local)
+## Test evidence (2026-12-15, local; accounting-fix rerun)
 
 | Check | Command | Result |
 |---|---|---|
-| Full backend suites | `python -m pytest tests advanced-arbitrage-terminal/backend/tests -q` | **50 passed** (20 pre-existing + 30 AAT incl. 17 new regression tests), 2 warnings (pytest cache permission on Windows; starlette deprecation) |
+| Full backend suites | `python -m pytest tests advanced-arbitrage-terminal/backend/tests -q` | **57 passed** (20 pre-existing + 37 AAT incl. 24 regression tests: 17 from `d7b95f1` + 7 accounting tests), 1 warning (starlette deprecation; cacheprovider disabled in audit reruns) |
 | Frontend production build | `npm run build` (in `advanced-arbitrage-terminal/frontend`) | **PASS** — `tsc -b && vite build`, 155.34 kB JS / 50.05 kB gzip |
 | Frontend module count | NAV list inspection | **21 modules** present (unchanged) |
 | Compose validation | YAML parse (no Docker CLI locally); structure printed | **PASS** — project `advanced-arbitrage-terminal`, services `aat-backend/aat-frontend/aat-postgres/aat-redis`. `docker compose config` itself runs in CI (`docker-config` job). |
@@ -89,12 +96,13 @@ Bonus nit fixed opportunistically: `/ws/scanner` now runs the blocking scan via 
 
 ## Remaining blockers / follow-ups
 
-1. **Live DB/Redis verification** on a Docker host (finding 6) — required before claiming production persistence.
+1. **Live DB/Redis verification** on a Docker host (finding 6) — required before claiming production persistence. Also outstanding from the independent audit: startup hydration (persisted rows are not loaded back into the in-memory account on restart) and DB reconnect if the database is down at startup.
 2. **Deployment prerequisites unchanged:** no VPS assigned yet; `advanced-arbitrage.akpterminal.tech` DNS/TLS pending; ports 18101/18102 free-check; Caddy backup before additive route. Phase 8 deploy NOT executed from this session.
-3. **Two review nits remain** (not in the 7): exit-fee placeholder price in `calculations.py` (net-profit modelling inaccuracy) and shared `explanation` state between Trading Terminal / AI Assistant views in `App.tsx`.
-4. Partial-close positions (`UNMATCHED`) need operator-driven handling beyond the current endpoint set; `recover_unmatched` covers pair residuals, not partial closes.
+3. **One review nit remains** (not in the original 7): shared `explanation` state between Trading Terminal / AI Assistant views in `App.tsx`. (The exit-fee nit is now fixed — see §8.)
+4. Partial-close positions (`UNMATCHED`) need operator-driven handling beyond the current endpoint set; `recover_unmatched` covers pair residuals, not partial closes. Related audit note: a partial close still decrements risk counters in full; entry fees are realized pro-rated by the closed fraction.
 5. `docker-compose.yml` `AAT_ENV` addition was permission-denied in-session (see finding 5 note); protection works via PostgreSQL-URL detection meanwhile.
+6. LIVE-mode misconfiguration surfaces as HTTP 500 (unhandled `RuntimeError` from `require_paper`) rather than a clean 403 — execution is still blocked before any fill (verified); polish only.
 
 ## Recommendation
 
-All 7 important findings have reproducible passing regression tests. PR #2 is **ready for re-review/merge consideration** once CI is green on this commit — with the explicit caveat that live PostgreSQL/Redis end-to-end verification (blocker 1) and the VPS/DNS items (blocker 2) remain open and no production-readiness claim is made here. Live trading remains disabled; PAPER only.
+All 7 original important findings plus the 3 accounting defects from the independent audit of `d7b95f1` (entry-fee accounting §4 addendum, funding idempotency §2 addendum, exit-fee pricing §8) now have reproducible passing regression tests (**57 passed locally**, frontend build PASS). PR #2 is ready for re-review/merge consideration once CI is green on this commit — with the explicit caveats that live PostgreSQL/Redis end-to-end verification and startup hydration (blocker 1) and the VPS/DNS items (blocker 2) remain open, and **no production-readiness claim is made**. Live trading remains disabled; PAPER only.

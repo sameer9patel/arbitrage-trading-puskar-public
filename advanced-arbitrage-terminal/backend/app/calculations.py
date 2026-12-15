@@ -134,22 +134,31 @@ def evaluate(
 
     candidates: list[Opportunity] = []
 
+    spot_mid = (spot.best_bid + spot.best_ask) / 2
+    perp_mid = (perp.best_bid + perp.best_ask) / 2
+
     def build(scenario: str, buy_price: float, sell_price: float, buy_filled: float,
               sell_filled: float, buy_is_spot: bool, borrow: float) -> Opportunity:
         exec_qty = min(buy_filled, sell_filled)
         gross_per_unit = sell_price - buy_price
         gross = gross_per_unit * exec_qty
-        # Entry: pay taker on both legs. Exit: assume convergence to mid of the leg bought.
+        # Entry: pay taker on both legs at their executable prices.
         entry_fees = buy_price * exec_qty * (costs.fees.spot_taker if buy_is_spot else costs.fees.perp_taker) \
             + sell_price * exec_qty * (costs.fees.perp_taker if buy_is_spot else costs.fees.spot_taker)
-        exit_mid = sell_price  # conservative placeholder replaced below by caller-neutral mid
-        exit_fees = exit_mid * exec_qty * (costs.fees.perp_taker if buy_is_spot else costs.fees.spot_taker) \
-            + exit_mid * exec_qty * (costs.fees.spot_taker if buy_is_spot else costs.fees.perp_taker)
+        # Exit (exit-fee fix): each leg closes in its OWN market at that
+        # market's converged reference price (its entry mid). The spot leg
+        # pays the spot taker rate on the spot mid; the perp leg pays the
+        # perp taker rate on the perp mid — independent of scenario
+        # direction, since both legs are closed either way.
+        exit_fees = exec_qty * (spot_mid * costs.fees.spot_taker
+                                + perp_mid * costs.fees.perp_taker)
         slippage = (buy_price + sell_price) * exec_qty * costs.slippage_bps / 10_000 * 2  # entry+exit, both legs
-        financing = sell_price * exec_qty * costs.financing_rate_annual * holding_days / 365.0
+        # Perp reference price: the sold leg in A, the bought leg in B.
+        perp_price = sell_price if buy_is_spot else buy_price
+        financing = perp_price * exec_qty * costs.financing_rate_annual * holding_days / 365.0
         # Funding: short perp receives when rate>0; long perp receives when rate<0.
         signed = funding_rate if buy_is_spot else -funding_rate
-        funding_income = signed * sell_price * exec_qty * settlements_held
+        funding_income = signed * perp_price * exec_qty * settlements_held
         net = (gross - entry_fees - exit_fees - slippage - borrow - financing - costs.other_cost_usd + funding_income)
         deployed = exec_qty * (buy_price + sell_price) / 1.0  # spot + perp margin notional (gross)
         net_notional = exec_qty * buy_price

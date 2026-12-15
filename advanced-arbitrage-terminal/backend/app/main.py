@@ -257,23 +257,39 @@ def close_paper_position(position_id: str, x_aat_token: str | None = Header(defa
 class FundingRequest(BaseModel):
     funding_rate: float
     perp_price: float
+    # Deterministic idempotency key for this settlement (e.g. exchange
+    # settlement timestamp). Optional for backward compatibility: when
+    # omitted, a deterministic key is derived from position+rate+price so
+    # an identical duplicate request is still safely ignored. Pass an
+    # explicit id to distinguish a genuinely new settlement that happens
+    # to carry identical rate/price.
+    settlement_id: str | None = None
 
 
 @app.post("/api/paper/positions/{position_id}/funding")
 def apply_position_funding(position_id: str, req: FundingRequest,
                            x_aat_token: str | None = Header(default=None)):
     """Accrue one funding settlement on an OPEN paper position. The amount
-    enters the daily-loss risk state when the position closes (net PnL)."""
+    enters the daily-loss risk state when the position closes (net PnL).
+
+    Idempotent (funding fix): a duplicate settlement_id (or an identical
+    request when no id is supplied) returns duplicate=true with 0.0 and
+    changes neither balance nor cumulative funding."""
     _check_admin(x_aat_token)
     settings.require_paper()
     position = _find_position(position_id)
     if position is None:
         raise HTTPException(status_code=404, detail="Position not found")
-    received = account.apply_funding(position, req.funding_rate, req.perp_price)
+    settlement_id = req.settlement_id or f"auto:{req.funding_rate}:{req.perp_price}"
+    key = account.funding_key(position, settlement_id)
+    duplicate = account.has_seen_funding(key)
+    received = account.apply_funding(position, req.funding_rate, req.perp_price,
+                                     settlement_id=settlement_id)
     _persist_position(position)
     _persist_account()
     return {"position_id": position.position_id, "funding_received_usd": received,
-            "cumulative_funding_usd": position.funding_received_usd, "status": position.status}
+            "cumulative_funding_usd": position.funding_received_usd, "status": position.status,
+            "settlement_id": settlement_id, "duplicate": duplicate}
 
 
 @app.post("/api/paper/pairs/{pair_id}/recover")

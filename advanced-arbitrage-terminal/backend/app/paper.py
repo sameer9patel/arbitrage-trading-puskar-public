@@ -56,6 +56,8 @@ class PaperAccount:
     positions: list[PaperPosition] = field(default_factory=list)
     fills: list[PaperFill] = field(default_factory=list)
     _orders: dict[str, PaperFill] = field(default_factory=dict, repr=False)
+    # Idempotency keys of applied funding settlements: "{position_id}:{settlement_id}".
+    _funding_settlements: set[str] = field(default_factory=set, repr=False)
 
     # --- idempotent single-leg simulation -----------------------------------
     def simulate_leg(self, client_order_id: str, symbol: str, market: str, side: str,
@@ -79,13 +81,38 @@ class PaperAccount:
         self._orders[client_order_id] = fill
         self.fills.append(fill)
         self.fees_paid_usd += fee
+        # Entry/exit/hedge fees are cash charges, deducted exactly once at
+        # fill time. The _orders idempotency map above guarantees a retried
+        # client_order_id returns the original fill without re-deducting,
+        # and partial fills charge fee only on the filled quantity.
+        self.balance_usd -= fee
         return fill
 
     # --- funding simulation ---------------------------------------------------
-    def apply_funding(self, position: PaperPosition, funding_rate: float, perp_price: float) -> float:
-        """One settlement. Short perp receives when rate>0; long perp receives when rate<0."""
+    def funding_key(self, position: PaperPosition, settlement_id: str) -> str:
+        return f"{position.position_id}:{settlement_id}"
+
+    def has_seen_funding(self, key: str) -> bool:
+        return key in self._funding_settlements
+
+    def apply_funding(self, position: PaperPosition, funding_rate: float, perp_price: float,
+                      settlement_id: str | None = None) -> float:
+        """One settlement. Short perp receives when rate>0; long perp receives when rate<0.
+
+        Idempotent when `settlement_id` is given (funding-idempotency fix):
+        a duplicate settlement for the same position returns 0.0 and changes
+        neither balance nor cumulative funding — hence it also cannot enter
+        daily PnL twice at close. Calls without an id keep legacy behaviour
+        (direct unit-test/internal use); the HTTP endpoint always passes a
+        deterministic key.
+        """
         if position.status != "OPEN":
             return 0.0
+        if settlement_id is not None:
+            key = self.funding_key(position, settlement_id)
+            if key in self._funding_settlements:
+                return 0.0
+            self._funding_settlements.add(key)
         received = (-funding_rate if position.perp_side == "BUY" else funding_rate) \
             * perp_price * position.qty
         position.funding_received_usd += received
@@ -105,6 +132,7 @@ class PaperAccount:
         """
         if position.status != "OPEN":
             return {"spot_pnl_usd": 0.0, "perp_pnl_usd": 0.0, "exit_fees_usd": 0.0,
+                    "entry_fees_usd": 0.0,
                     "funding_received_usd": position.funding_received_usd,
                     "net_pnl_usd": 0.0, "already_closed": True,
                     "position_status": position.status}
@@ -115,22 +143,32 @@ class PaperAccount:
                                spot_close_side, position.qty, spot_book, costs)
         f2 = self.simulate_leg(f"close:{position.position_id}:perp", position.symbol, "perp",
                                perp_close_side, position.qty, perp_book, costs)
-        # PnL on FILLED quantities only (signed by original side), minus exit fees.
-        # Funding was already credited to balance during the hold; net_pnl_usd
-        # reports PnL + funding once, here at first close only.
+        # PnL on FILLED quantities only (signed by original side).
+        # Fee accounting (entry-fee fix): entry and exit fees were already
+        # deducted from balance at fill time by simulate_leg (exactly once).
+        # Realized PnL therefore charges them here — entry fees pro-rated by
+        # the closed fraction, exit fees in full — while balance at close
+        # moves only by the price PnL. Invariant for a full round trip:
+        #   balance_delta == net_pnl_usd == price_pnl - entry - exit + funding
+        #   realized_pnl_usd delta == net_pnl_usd - funding_received
         spot_pnl = (f1.avg_price - position.spot_entry_price) * f1.qty_filled \
             * (1 if position.spot_side == "BUY" else -1) if f1.qty_filled else 0.0
         perp_pnl = (f2.avg_price - position.perp_entry_price) * f2.qty_filled \
             * (1 if position.perp_side == "BUY" else -1) if f2.qty_filled else 0.0
         exit_fees = f1.fee_usd + f2.fee_usd
-        pnl = spot_pnl + perp_pnl - exit_fees
-        self.realized_pnl_usd += pnl
-        self.balance_usd += pnl
+        price_pnl = spot_pnl + perp_pnl
+        closed_qty = min(f1.qty_filled, f2.qty_filled)
+        closed_frac = (closed_qty / position.qty) if position.qty > 0 else 0.0
+        entry_charge = position.entry_fees_usd * min(1.0, closed_frac)
+        realized_delta = price_pnl - entry_charge - exit_fees
+        self.realized_pnl_usd += realized_delta
+        self.balance_usd += price_pnl
         fully_closed = (f1.qty_filled >= position.qty - 1e-12
                         and f2.qty_filled >= position.qty - 1e-12)
         position.status = "CLOSED" if fully_closed else "UNMATCHED"
         return {"spot_pnl_usd": spot_pnl, "perp_pnl_usd": perp_pnl,
-                "exit_fees_usd": exit_fees, "funding_received_usd": position.funding_received_usd,
-                "net_pnl_usd": pnl + position.funding_received_usd,
+                "exit_fees_usd": exit_fees, "entry_fees_usd": entry_charge,
+                "funding_received_usd": position.funding_received_usd,
+                "net_pnl_usd": realized_delta + position.funding_received_usd,
                 "already_closed": False, "position_status": position.status,
                 "fully_closed": fully_closed}

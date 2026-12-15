@@ -59,12 +59,12 @@ class OMS:
     def _open_position(self, pair: PairOrder, m1: str, s1: str, s2: str,
                        matched_qty: float, leg1: PaperFill, leg2: PaperFill,
                        now_ms: int) -> PaperPosition:
-        # Fees pro-rated to the matched portion of each fill.
-        fees = 0.0
-        if leg1.qty_filled > 0:
-            fees += leg1.fee_usd * (matched_qty / leg1.qty_filled)
-        if leg2.qty_filled > 0:
-            fees += leg2.fee_usd * (matched_qty / leg2.qty_filled)
+        # Full leg fees (not pro-rated): any residual is hedged/flattened as
+        # part of this same pair trade, so all of the pair's entry-side fees
+        # belong to the position's realized outcome at close. Together with
+        # the hedge fee added in _attempt_hedge this makes
+        # position.entry_fees_usd == total fees charged for the pair.
+        fees = leg1.fee_usd + leg2.fee_usd
         position = PaperPosition(
             position_id=_new_id("pos"), symbol=pair.symbol, scenario=pair.scenario,
             qty=matched_qty,
@@ -89,6 +89,11 @@ class OMS:
             f"{pair.client_order_id}:hedge:{pair.hedge_attempts}", pair.symbol,
             pair.hedge_market, pair.hedge_side, residual_qty, book, costs)
         pair.hedge_fill = fill
+        # Attribute the hedge fee to the matched position (if any) so closing
+        # realizes it together with the entry fees. The fee itself was
+        # deducted from balance exactly once inside simulate_leg.
+        if pair.position is not None and fill is not None:
+            pair.position.entry_fees_usd += fill.fee_usd
         return fill
 
     def _settle_state(self, pair: PairOrder, residual_qty: float) -> PairOrder:
