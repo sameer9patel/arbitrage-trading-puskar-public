@@ -62,16 +62,27 @@ app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:18102", "htt
                    allow_methods=["GET", "POST"], allow_headers=["*"])
 
 
-def _check_admin(token: str | None) -> None:
-    """Fail closed in production (finding 5); token required when configured."""
+def _admin_authorized(token: str | None) -> bool:
+    """Single authorization decision shared by HTTP and WebSocket gates.
+
+    Token configured -> constant-time compare must pass. No token
+    configured -> authorised only outside production (local development);
+    in production this FAILS CLOSED (finding 5)."""
     if settings.admin_token:
         presented = hashlib.sha256((token or "").encode()).digest()
         expected = hashlib.sha256(settings.admin_token.encode()).digest()
-        if not hmac.compare_digest(presented, expected):
-            raise HTTPException(status_code=401, detail="Valid X-AAT-Token required for mutating endpoints")
-    elif settings.is_production:
-        raise HTTPException(status_code=503,
-                            detail="Mutating endpoints disabled: AAT_ADMIN_TOKEN is not set in production")
+        return hmac.compare_digest(presented, expected)
+    return not settings.is_production
+
+
+def _check_admin(token: str | None) -> None:
+    """Fail closed in production (finding 5); token required when configured."""
+    if _admin_authorized(token):
+        return
+    if settings.admin_token:
+        raise HTTPException(status_code=401, detail="Valid X-AAT-Token required for this endpoint")
+    raise HTTPException(status_code=503,
+                        detail="Endpoint disabled: AAT_ADMIN_TOKEN is not set in production")
 
 
 # --- persistence helpers (best-effort; health reports the true state) ----------
@@ -355,7 +366,12 @@ def recover_pair(pair_id: str, x_aat_token: str | None = Header(default=None)):
 
 
 @app.get("/api/paper/portfolio")
-def paper_portfolio():
+def paper_portfolio(x_aat_token: str | None = Header(default=None)):
+    # Same gate as mutating endpoints (audit MEDIUM 1): in production the
+    # portfolio (positions/fills/balances) is never exposed unauthenticated.
+    # Local development (no token configured, non-production) still works
+    # with no header; the deployed UI already sends X-AAT-Token.
+    _check_admin(x_aat_token)
     return {"account_id": account.account_id, "balance_usd": account.balance_usd,
             "realized_pnl_usd": account.realized_pnl_usd, "funding_received_usd": account.funding_received_usd,
             "fees_paid_usd": account.fees_paid_usd,
@@ -411,7 +427,23 @@ def explain(req: ExplainRequest):
 
 @app.websocket("/ws/scanner")
 async def ws_scanner(websocket: WebSocket):
-    await websocket.accept()
+    # Equivalent gate for WebSockets (audit MEDIUM 1): browsers cannot set
+    # headers on a WS handshake, so the token may arrive either as an
+    # X-AAT-Token header (non-browser clients) or as the first
+    # Sec-WebSocket-Protocol value (browser clients). Rejected BEFORE
+    # accept in production: 4401 (bad/missing token when one is configured)
+    # or 4503 (fail-closed: production with no token configured).
+    presented = websocket.headers.get("x-aat-token")
+    offered = [p.strip() for p in websocket.headers.get("sec-websocket-protocol", "").split(",") if p.strip()]
+    if not presented and offered:
+        presented = offered[0]
+    if not _admin_authorized(presented):
+        await websocket.close(code=4401 if settings.admin_token else 4503)
+        return
+    if offered:
+        await websocket.accept(subprotocol=offered[0])
+    else:
+        await websocket.accept()
     try:
         import asyncio
         while True:

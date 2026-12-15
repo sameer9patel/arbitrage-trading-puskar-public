@@ -351,9 +351,51 @@ jobs:
           done
           exit "$fail"
 
+  dependency-audit:
+    # Audit MEDIUM 2: pinned Python deps (pip-audit) + locked npm deps
+    # (npm audit). Fails the build on any known vulnerability at or
+    # above moderate severity; results are never suppressed.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Audit Python dependencies (pip-audit)
+        shell: bash
+        run: |
+          set -uo pipefail
+          {
+            echo "### dependency-audit"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -f advanced-arbitrage-terminal/backend/requirements.txt ]; then
+            python3 -m pip install --user pip-audit
+            python3 -m pip_audit -r advanced-arbitrage-terminal/backend/requirements.txt 2>&1 | tee pip-audit.txt
+            # pip-audit exits non-zero when vulnerabilities are found; surface output.
+            test "${PIPESTATUS[0]}" -eq 0
+          else
+            echo "No AAT requirements.txt found; skipping Python audit."
+          fi
+
+      - name: Audit frontend dependencies (npm audit)
+        shell: bash
+        run: |
+          set -uo pipefail
+          if [ -f advanced-arbitrage-terminal/frontend/package-lock.json ]; then
+            cd advanced-arbitrage-terminal/frontend
+            npm ci --ignore-scripts
+            npm audit --audit-level=moderate 2>&1 | tee npm-audit.txt
+            test "${PIPESTATUS[0]}" -eq 0
+          else
+            echo "No frontend package-lock.json found; skipping npm audit."
+          fi
+
   test-report:
     if: always()
-    needs: [secret-guard, python-tests, frontend-build, docker-config]
+    needs: [secret-guard, python-tests, frontend-build, docker-config, dependency-audit]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -371,6 +413,7 @@ jobs:
           PYTHON_TESTS: ${{ needs.python-tests.result }}
           FRONTEND_BUILD: ${{ needs.frontend-build.result }}
           DOCKER_CONFIG: ${{ needs.docker-config.result }}
+          DEPENDENCY_AUDIT: ${{ needs.dependency-audit.result }}
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           COMMIT_SHA: ${{ github.sha }}
@@ -378,7 +421,7 @@ jobs:
         run: |
           set -uo pipefail
           overall="PASS"
-          for result in "$SECRET_GUARD" "$PYTHON_TESTS" "$FRONTEND_BUILD" "$DOCKER_CONFIG"; do
+          for result in "$SECRET_GUARD" "$PYTHON_TESTS" "$FRONTEND_BUILD" "$DOCKER_CONFIG" "$DEPENDENCY_AUDIT"; do
             case "$result" in
               failure|cancelled) overall="FAIL" ;;
             esac
@@ -394,6 +437,7 @@ jobs:
             echo "| python-tests | ${PYTHON_TESTS} |"
             echo "| frontend-build | ${FRONTEND_BUILD} |"
             echo "| docker-config | ${DOCKER_CONFIG} |"
+            echo "| dependency-audit | ${DEPENDENCY_AUDIT} |"
             echo "| **Overall** | **${overall}** |"
             echo
           } >> "$GITHUB_STEP_SUMMARY"

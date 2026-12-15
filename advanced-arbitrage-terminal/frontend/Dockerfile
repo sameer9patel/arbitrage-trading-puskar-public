@@ -1,7 +1,8 @@
-FROM node:20-alpine AS build
+FROM node:22-alpine AS build
 WORKDIR /src
-COPY package.json package-lock.json* ./
-RUN npm install
+# Deterministic install from the committed lockfile (audit MEDIUM 2).
+COPY package.json package-lock.json ./
+RUN npm ci
 COPY . .
 RUN npm run build
 
