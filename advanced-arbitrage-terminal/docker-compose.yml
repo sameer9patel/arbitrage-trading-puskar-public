@@ -36,7 +36,8 @@ services:
     container_name: aat-frontend
     restart: unless-stopped
     ports:
-      - "127.0.0.1:18102:80"
+      # Container port 8080: frontend nginx runs as non-root (see Dockerfile).
+      - "127.0.0.1:18102:8080"
     depends_on: [aat-backend]
     networks: [aat-net]
 

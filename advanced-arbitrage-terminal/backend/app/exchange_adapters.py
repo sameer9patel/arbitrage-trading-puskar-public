@@ -55,6 +55,16 @@ def _book(symbol: str, bids, asks) -> OrderBook:
     return OrderBook(symbol=symbol, bids=b, asks=a)
 
 
+def _stamp_receipt(book: OrderBook) -> OrderBook:
+    """Stamp local receipt time when the payload carries no book timestamp
+    (Binance REST depth has none). REST books are fetched on demand, so
+    receipt time is the honest freshness reference; parsers stay pure."""
+    if book.ts_ms <= 0:
+        import time
+        book.ts_ms = int(time.time() * 1000)
+    return book
+
+
 def parse_binance_depth(payload: dict, symbol: str) -> OrderBook:
     return _book(symbol, payload.get("bids", []), payload.get("asks", []))
 
@@ -109,7 +119,8 @@ class BinancePublicAdapter:
     def fetch_book(self, symbol: str, market: str, limit: int = 20) -> OrderBook:
         base = "https://fapi.binance.com" if market == "perp" else "https://api.binance.com"
         path = "/fapi/v1/depth" if market == "perp" else "/api/v3/depth"
-        return parse_binance_depth(self._get(base + path, {"symbol": symbol, "limit": limit}), symbol)
+        book = parse_binance_depth(self._get(base + path, {"symbol": symbol, "limit": limit}), symbol)
+        return _stamp_receipt(book)
 
     def fetch_funding(self, symbol: str) -> FundingInfo:
         data = self._get("https://fapi.binance.com/fapi/v1/premiumIndex", {"symbol": symbol})
@@ -141,7 +152,7 @@ class BybitPublicAdapter:
         book, _ = parse_bybit_tickers(data.get("result", {}), symbol)
         if book is None:
             raise ValueError(f"Bybit returned no usable book for {symbol}")
-        return book
+        return _stamp_receipt(book)
 
     def fetch_funding(self, symbol: str) -> FundingInfo:
         data = self._get("https://api.bybit.com/v5/market/tickers",

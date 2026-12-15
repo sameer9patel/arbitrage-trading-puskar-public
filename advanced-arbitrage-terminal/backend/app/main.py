@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field
 
 from .backtest import Bar, run_backtest
 from .cache import SpotCache
-from .calculations import CostAssumptions, FeeSchedule, evaluate
+from .calculations import CostAssumptions, FeeSchedule, book_is_stale, evaluate
 from .config import settings
 from .exchange_adapters import BinancePublicAdapter, allow_short_spot
 from .oms import ALLOWED_SCENARIOS, OMS
@@ -143,9 +143,17 @@ def scan(symbols: list[str], notional_usd: float, settlements: int, *, use_cache
         except Exception as exc:  # stale/unavailable feed is reported, never faked
             out.append({"symbol": symbol, "error": f"Market data unavailable: {type(exc).__name__}"})
             continue
+        now_ms = int(time.time() * 1000)
+        if book_is_stale(spot, now_ms, settings.max_book_age_ms) or \
+                book_is_stale(perp, now_ms, settings.max_book_age_ms):
+            out.append({"symbol": symbol,
+                        "error": f"Stale order book rejected (age limit {settings.max_book_age_ms}ms; "
+                                 f"missing/future timestamps are treated as stale)"})
+            continue
         opp = evaluate(symbol, spot, perp, notional_usd=notional_usd,
                        funding_rate=funding.rate, settlements_held=settlements,
-                       allow_short_spot=allow_short_spot(adapter.name))
+                       allow_short_spot=allow_short_spot(adapter.name),
+                       max_book_age_ms=settings.max_book_age_ms, now_ms=now_ms)
         if opp is None:
             out.append({"symbol": symbol, "error": "Insufficient/crossed book depth"})
         else:

@@ -27,6 +27,11 @@ class Settings:
         default_factory=lambda: os.getenv("AAT_DATABASE_URL", "sqlite:///./aat_local.db")
     )
     redis_url: str = field(default_factory=lambda: os.getenv("AAT_REDIS_URL", ""))
+    # Scanner freshness gate (LOW hardening): books older than this are
+    # rejected in opportunity evaluation (missing/far-future timestamps
+    # also rejected). <= 0 disables the gate. Default 30s suits REST
+    # polling; WS feeds should tighten it.
+    max_book_age_ms: int = field(default_factory=lambda: int(os.getenv("AAT_MAX_BOOK_AGE_MS", "30000")))
     # Mutating endpoints require this header when set. Never sent to a browser
     # as an exchange secret; exchange keys are never returned by the API.
     admin_token: str = field(default_factory=lambda: os.getenv("AAT_ADMIN_TOKEN", ""))

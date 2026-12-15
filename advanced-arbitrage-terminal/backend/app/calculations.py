@@ -96,6 +96,30 @@ def vwap_fill(levels: list[BookLevel], qty: float) -> tuple[float, float]:
     return notional / filled, filled
 
 
+CLOCK_SKEW_TOLERANCE_MS = 5_000
+
+
+def book_is_stale(book: OrderBook, now_ms: int, max_age_ms: int | None) -> bool:
+    """Freshness gate for order-book timestamps (LOW hardening).
+
+    - Disabled when max_age_ms is None or <= 0.
+    - Missing timestamp (ts_ms <= 0) is stale: freshness cannot be proven.
+      (Live REST adapters stamp receipt time in fetch_book; locally
+      constructed books in unit tests simply don't enable the gate.)
+    - Clock anomalies: a timestamp more than CLOCK_SKEW_TOLERANCE_MS in
+      the future is rejected; smaller future skew counts as age 0.
+    - Boundary: age == max_age_ms is still fresh.
+    """
+    if max_age_ms is None or max_age_ms <= 0:
+        return False
+    if book.ts_ms <= 0:
+        return True
+    age = now_ms - book.ts_ms
+    if age < -CLOCK_SKEW_TOLERANCE_MS:
+        return True
+    return age > max_age_ms
+
+
 def _score(net_bps: float, executable_notional: float, funding_rate: float) -> float:
     # Ranking only. Execution additionally requires risk checks + book depth + freshness.
     s = max(0.0, min(50.0, net_bps))                       # up to 50 pts for net bps
@@ -116,14 +140,23 @@ def evaluate(
     costs: CostAssumptions | None = None,
     allow_short_spot: bool = False,
     volatility_bps: float = 0.0,
+    max_book_age_ms: int | None = None,
+    now_ms: int | None = None,
 ) -> Opportunity | None:
     """Evaluate both scenarios from executable (depth-walked) prices; return the better net one.
 
     Returns None if either book is empty/crossed or depth is zero.
+    Freshness (LOW hardening): when BOTH max_book_age_ms (> 0) and now_ms
+    are supplied, a stale/missing/far-future-timestamped book on either
+    market rejects the opportunity. Omitting either parameter disables
+    the gate (existing direct/unit-test callers).
     """
     costs = costs or CostAssumptions()
     if not spot.bids or not spot.asks or not perp.bids or not perp.asks:
         return None
+    if now_ms is not None and max_book_age_ms is not None and max_book_age_ms > 0:
+        if book_is_stale(spot, now_ms, max_book_age_ms) or book_is_stale(perp, now_ms, max_book_age_ms):
+            return None
     if spot.best_bid <= 0 or perp.best_bid <= 0 or spot.best_ask < spot.best_bid or perp.best_ask < perp.best_bid:
         return None
 
