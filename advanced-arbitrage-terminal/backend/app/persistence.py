@@ -17,6 +17,7 @@ from typing import Any
 
 from sqlalchemy import BigInteger, Float, Integer, String, Text, create_engine, select
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 from sqlalchemy.types import JSON
 
@@ -68,6 +69,25 @@ class FillRow(Base):
     avg_price: Mapped[float] = mapped_column(Float, nullable=False)
     fee_usd: Mapped[float] = mapped_column(Float, nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False)
+
+
+class FundingSettlementRow(Base):
+    """Durable funding-settlement idempotency ledger (funding fix).
+
+    One row per APPLIED settlement, keyed by (position_id, settlement_id)
+    where settlement_id is the exchange's own settlement timestamp/unique
+    id supplied by the caller — never a server-derived rate/price hash.
+    The composite PK makes duplicate protection survive restarts and is
+    the durable complement of PaperAccount's in-memory key set.
+    """
+    __tablename__ = "aat_funding_settlements"
+    position_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    settlement_id: Mapped[str] = mapped_column(String(256), primary_key=True)
+    account_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    funding_rate: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    perp_price: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    amount_usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    created_at: Mapped[datetime] = mapped_column(default=lambda: datetime.now(timezone.utc))
 
 
 class AuditRow(Base):
@@ -168,6 +188,36 @@ class AatRepository:
                 select(FillRow).where(FillRow.account_id == account_id)).all()
             return [{c.name: getattr(r, c.name) for c in FillRow.__table__.columns}
                     for r in rows]
+
+    # --- funding settlements (durable idempotency) -----------------------------
+    def funding_settlement_exists(self, position_id: str, settlement_id: str) -> bool:
+        with Session(self.engine) as session:
+            return session.get(FundingSettlementRow, (position_id, settlement_id)) is not None
+
+    def record_funding_settlement(self, account_id: str, position_id: str, settlement_id: str,
+                                  funding_rate: float, perp_price: float, amount_usd: float) -> bool:
+        """Insert one applied settlement. Returns True if inserted, False if
+        the (position_id, settlement_id) pair was already recorded."""
+        with Session(self.engine) as session:
+            if session.get(FundingSettlementRow, (position_id, settlement_id)) is not None:
+                return False
+            session.add(FundingSettlementRow(
+                account_id=account_id, position_id=position_id, settlement_id=settlement_id,
+                funding_rate=funding_rate, perp_price=perp_price, amount_usd=amount_usd))
+            try:
+                session.commit()
+                return True
+            except IntegrityError:
+                session.rollback()
+                return False
+
+    def load_funding_settlement_keys(self, account_id: str) -> set[str]:
+        """All persisted keys as "{position_id}:{settlement_id}" (startup resync)."""
+        with Session(self.engine) as session:
+            rows = session.scalars(
+                select(FundingSettlementRow).where(
+                    FundingSettlementRow.account_id == account_id)).all()
+            return {f"{r.position_id}:{r.settlement_id}" for r in rows}
 
     def audit(self, action: str, detail: dict | None = None, actor: str = "operator") -> None:
         with Session(self.engine) as session:

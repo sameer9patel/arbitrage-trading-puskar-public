@@ -202,11 +202,19 @@ def test_funding_endpoint_duplicate_request_is_noop(client):
     assert dup.json()["duplicate"] is True and dup.json()["funding_received_usd"] == 0.0
     assert main_mod.account.balance_usd == bal
     assert main_mod.account.funding_received_usd == cum
-    # Identical request WITHOUT an explicit id is also deduped (derived key).
+    # settlement_id is now MANDATORY (no rate/price-derived fallback):
+    # a request without one is rejected 422 and credits nothing.
     p2 = {"funding_rate": 0.002, "perp_price": 100_500}
+    missing = client.post(f"/api/paper/positions/{pos_id}/funding", json=p2)
+    assert missing.status_code == 422
+    assert main_mod.account.balance_usd == bal and main_mod.account.funding_received_usd == cum
+    # Same rate/price with a NEW explicit settlement id is a genuine new
+    # settlement and IS credited; resubmitting that id is a duplicate.
+    p2["settlement_id"] = "ts-124"
     a = client.post(f"/api/paper/positions/{pos_id}/funding", json=p2)
     b = client.post(f"/api/paper/positions/{pos_id}/funding", json=p2)
-    assert a.json()["duplicate"] is False and b.json()["duplicate"] is True
+    assert a.json()["duplicate"] is False and a.json()["funding_received_usd"] > 0
+    assert b.json()["duplicate"] is True and b.json()["funding_received_usd"] == 0.0
     # Close: daily risk PnL reflects each settlement exactly once.
     closed = client.post(f"/api/paper/positions/{pos_id}/close")
     assert closed.json()["already_closed"] is False

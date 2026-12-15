@@ -45,6 +45,15 @@ _started = time.time()
 async def lifespan(app: FastAPI):
     global repo
     repo = build_repository(settings.database_url)
+    # Resync durable funding-settlement keys into the in-memory set so
+    # duplicate protection survives restarts even before the first
+    # repository check (the repository remains the durable source of truth).
+    if repo is not None and repo.connected:
+        try:
+            account._funding_settlements.update(
+                repo.load_funding_settlement_keys(account.account_id))
+        except Exception as exc:
+            log.warning("AAT funding-settlement resync failed (%s)", type(exc).__name__)
     yield
 
 
@@ -257,13 +266,14 @@ def close_paper_position(position_id: str, x_aat_token: str | None = Header(defa
 class FundingRequest(BaseModel):
     funding_rate: float
     perp_price: float
-    # Deterministic idempotency key for this settlement (e.g. exchange
-    # settlement timestamp). Optional for backward compatibility: when
-    # omitted, a deterministic key is derived from position+rate+price so
-    # an identical duplicate request is still safely ignored. Pass an
-    # explicit id to distinguish a genuinely new settlement that happens
-    # to carry identical rate/price.
-    settlement_id: str | None = None
+    # MANDATORY idempotency key: the exchange's own funding settlement
+    # timestamp or unique settlement identifier (e.g. Binance
+    # nextFundingTime for that settlement). The server NEVER derives an
+    # id from rate/price — two genuine settlements can share identical
+    # rate and price, and a derived key would wrongly reject the second.
+    # Missing/empty -> HTTP 422 (pydantic required + min_length).
+    settlement_id: str = Field(..., min_length=1,
+                               description="Exchange funding settlement timestamp or unique settlement id")
 
 
 @app.post("/api/paper/positions/{position_id}/funding")
@@ -272,19 +282,46 @@ def apply_position_funding(position_id: str, req: FundingRequest,
     """Accrue one funding settlement on an OPEN paper position. The amount
     enters the daily-loss risk state when the position closes (net PnL).
 
-    Idempotent (funding fix): a duplicate settlement_id (or an identical
-    request when no id is supplied) returns duplicate=true with 0.0 and
-    changes neither balance nor cumulative funding."""
+    Idempotent (funding fix): settlement_id is mandatory (422 when
+    missing/empty) and must be the exchange's settlement timestamp/unique
+    id — never derived from rate/price server-side. Dedup key is
+    (position_id, settlement_id), checked against BOTH the in-memory set
+    and the durable aat_funding_settlements ledger, so protection
+    survives restarts. A duplicate returns duplicate=true, credits 0.0,
+    and changes neither balance nor cumulative funding."""
     _check_admin(x_aat_token)
     settings.require_paper()
     position = _find_position(position_id)
     if position is None:
         raise HTTPException(status_code=404, detail="Position not found")
-    settlement_id = req.settlement_id or f"auto:{req.funding_rate}:{req.perp_price}"
+    settlement_id = req.settlement_id.strip()
+    if not settlement_id:
+        raise HTTPException(status_code=422, detail="settlement_id must be a non-empty exchange settlement identifier")
     key = account.funding_key(position, settlement_id)
     duplicate = account.has_seen_funding(key)
-    received = account.apply_funding(position, req.funding_rate, req.perp_price,
-                                     settlement_id=settlement_id)
+    if not duplicate and repo is not None and repo.connected:
+        try:
+            duplicate = repo.funding_settlement_exists(position.position_id, settlement_id)
+        except Exception as exc:
+            log.warning("AAT funding dedup check failed (%s)", type(exc).__name__)
+            duplicate = False
+        if duplicate:
+            account._funding_settlements.add(key)  # resync memory from durable ledger
+    received = 0.0
+    applied = False
+    if not duplicate:
+        received = account.apply_funding(position, req.funding_rate, req.perp_price,
+                                         settlement_id=settlement_id)
+        # apply_funding records the key only for an OPEN position; mirror
+        # exactly what was applied into the durable ledger.
+        applied = position.status == "OPEN"
+    if applied and repo is not None and repo.connected:
+        try:
+            repo.record_funding_settlement(account.account_id, position.position_id,
+                                           settlement_id, req.funding_rate,
+                                           req.perp_price, received)
+        except Exception as exc:
+            log.warning("AAT persist funding settlement failed (%s)", type(exc).__name__)
     _persist_position(position)
     _persist_account()
     return {"position_id": position.position_id, "funding_received_usd": received,

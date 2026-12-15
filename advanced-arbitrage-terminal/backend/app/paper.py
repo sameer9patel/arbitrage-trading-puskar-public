@@ -56,7 +56,10 @@ class PaperAccount:
     positions: list[PaperPosition] = field(default_factory=list)
     fills: list[PaperFill] = field(default_factory=list)
     _orders: dict[str, PaperFill] = field(default_factory=dict, repr=False)
-    # Idempotency keys of applied funding settlements: "{position_id}:{settlement_id}".
+    # In-memory cache of applied funding settlement keys
+    # ("{position_id}:{settlement_id}"). The durable ledger is
+    # aat_funding_settlements (app/persistence.py); the API checks both so
+    # duplicate protection survives restarts.
     _funding_settlements: set[str] = field(default_factory=set, repr=False)
 
     # --- idempotent single-leg simulation -----------------------------------
@@ -102,9 +105,10 @@ class PaperAccount:
         Idempotent when `settlement_id` is given (funding-idempotency fix):
         a duplicate settlement for the same position returns 0.0 and changes
         neither balance nor cumulative funding — hence it also cannot enter
-        daily PnL twice at close. Calls without an id keep legacy behaviour
-        (direct unit-test/internal use); the HTTP endpoint always passes a
-        deterministic key.
+        daily PnL twice at close. The settlement_id must be the exchange's
+        own settlement timestamp/unique id; it is never derived from
+        rate/price. Calls without an id keep legacy behaviour (direct
+        unit-test/internal use only); the HTTP endpoint requires an id.
         """
         if position.status != "OPEN":
             return 0.0
