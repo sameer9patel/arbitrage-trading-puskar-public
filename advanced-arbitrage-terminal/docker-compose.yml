@@ -1,0 +1,78 @@
+# Independent AAT stack — NEVER run this against the Pushkar project.
+# Project name, container names, network, volumes, DB and Redis are all AAT-owned.
+# Host ports 18101/18102 must be verified free on the VPS before deploy
+# (ss -lntp). Bind to localhost; Caddy/Nginx routes public traffic to them.
+name: advanced-arbitrage-terminal
+
+services:
+  aat-backend:
+    build: ./backend
+    container_name: aat-backend
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      AAT_TRADING_MODE: PAPER
+      AAT_LIVE_TRADING_ENABLED: "false"
+      AAT_DATABASE_URL: postgresql+psycopg://aat:${AAT_DB_PASSWORD:?set AAT_DB_PASSWORD in .env}@aat-postgres:5432/aat
+      AAT_REDIS_URL: redis://aat-redis:6379/0
+    ports:
+      - "127.0.0.1:18101:18101"
+    depends_on:
+      aat-postgres:
+        condition: service_healthy
+      aat-redis:
+        condition: service_healthy
+    networks: [aat-net]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:18101/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  aat-frontend:
+    build: ./frontend
+    container_name: aat-frontend
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:18102:80"
+    depends_on: [aat-backend]
+    networks: [aat-net]
+
+  aat-postgres:
+    image: postgres:16-alpine
+    container_name: aat-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: aat
+      POSTGRES_USER: aat
+      POSTGRES_PASSWORD: "${AAT_DB_PASSWORD:?set AAT_DB_PASSWORD in .env}"
+    volumes:
+      - aat-pgdata:/var/lib/postgresql/data
+    networks: [aat-net]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aat -d aat"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  aat-redis:
+    image: redis:7-alpine
+    container_name: aat-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - aat-redisdata:/data
+    networks: [aat-net]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  aat-pgdata:
+  aat-redisdata:
+
+networks:
+  aat-net:
+    name: aat-net

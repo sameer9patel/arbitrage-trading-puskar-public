@@ -1,0 +1,118 @@
+"""Independent paper-trading broker. Virtual balances only; never touches an exchange.
+
+Executions walk the real order book supplied by the caller, charge fees +
+a slippage buffer, allow partial fills when depth is insufficient, and
+simulate funding settlements for open perpetual legs.
+Paper and live portfolios are separate objects by construction.
+"""
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass, field
+
+from .calculations import CostAssumptions, OrderBook, vwap_fill
+
+
+def _new_id(prefix: str) -> str:
+    return f"{prefix}-{uuid.uuid4().hex[:12]}"
+
+
+@dataclass
+class PaperFill:
+    order_id: str
+    symbol: str
+    market: str          # "spot" | "perp"
+    side: str            # "BUY" | "SELL"
+    qty_filled: float
+    qty_requested: float
+    avg_price: float
+    fee_usd: float
+    status: str          # FILLED | PARTIAL | REJECTED (no depth)
+
+
+@dataclass
+class PaperPosition:
+    position_id: str
+    symbol: str
+    scenario: str
+    qty: float
+    spot_side: str       # BUY (long spot) or SELL (short spot, scenario B)
+    perp_side: str       # SELL (short perp) or BUY (long perp)
+    spot_entry_price: float
+    perp_entry_price: float
+    entry_fees_usd: float
+    opened_at_ms: int = 0
+    funding_received_usd: float = 0.0
+    status: str = "OPEN"  # OPEN | CLOSED | UNMATCHED
+
+
+@dataclass
+class PaperAccount:
+    account_id: str = field(default_factory=lambda: _new_id("paper"))
+    balance_usd: float = 100_000.0
+    realized_pnl_usd: float = 0.0
+    funding_received_usd: float = 0.0
+    fees_paid_usd: float = 0.0
+    positions: list[PaperPosition] = field(default_factory=list)
+    fills: list[PaperFill] = field(default_factory=list)
+    _orders: dict[str, PaperFill] = field(default_factory=dict, repr=False)
+
+    # --- idempotent single-leg simulation -----------------------------------
+    def simulate_leg(self, client_order_id: str, symbol: str, market: str, side: str,
+                     qty: float, book: OrderBook, costs: CostAssumptions | None = None) -> PaperFill:
+        if client_order_id in self._orders:  # duplicate protection
+            return self._orders[client_order_id]
+        costs = costs or CostAssumptions()
+        levels = book.asks if side == "BUY" else book.bids
+        avg, filled = vwap_fill(levels, qty)
+        if filled <= 0:
+            fill = PaperFill(client_order_id, symbol, market, side, 0.0, qty, 0.0, 0.0, "REJECTED")
+            self._orders[client_order_id] = fill
+            self.fills.append(fill)
+            return fill
+        slip_mult = 1 + (costs.slippage_bps / 10_000 if side == "BUY" else -costs.slippage_bps / 10_000)
+        exec_price = avg * slip_mult
+        rate = costs.fees.spot_taker if market == "spot" else costs.fees.perp_taker
+        fee = exec_price * filled * rate
+        status = "FILLED" if filled >= qty - 1e-12 else "PARTIAL"
+        fill = PaperFill(client_order_id, symbol, market, side, filled, qty, exec_price, fee, status)
+        self._orders[client_order_id] = fill
+        self.fills.append(fill)
+        self.fees_paid_usd += fee
+        return fill
+
+    # --- funding simulation ---------------------------------------------------
+    def apply_funding(self, position: PaperPosition, funding_rate: float, perp_price: float) -> float:
+        """One settlement. Short perp receives when rate>0; long perp receives when rate<0."""
+        if position.status != "OPEN":
+            return 0.0
+        received = (-funding_rate if position.perp_side == "BUY" else funding_rate) \
+            * perp_price * position.qty
+        position.funding_received_usd += received
+        self.funding_received_usd += received
+        self.balance_usd += received
+        return received
+
+    def close_position(self, position: PaperPosition, spot_book: OrderBook,
+                       perp_book: OrderBook, costs: CostAssumptions | None = None) -> dict:
+        costs = costs or CostAssumptions()
+        spot_close_side = "SELL" if position.spot_side == "BUY" else "BUY"
+        perp_close_side = "SELL" if position.perp_side == "BUY" else "BUY"
+        f1 = self.simulate_leg(_new_id("close-spot"), position.symbol, "spot",
+                               spot_close_side, position.qty, spot_book, costs)
+        f2 = self.simulate_leg(_new_id("close-perp"), position.symbol, "perp",
+                               perp_close_side, position.qty, perp_book, costs)
+        # PnL: spot leg + perp leg (signed by original side), minus exit fees,
+        # plus funding already credited to balance during the hold.
+        spot_pnl = (f1.avg_price - position.spot_entry_price) * position.qty \
+            * (1 if position.spot_side == "BUY" else -1) if f1.qty_filled else 0.0
+        perp_pnl = (f2.avg_price - position.perp_entry_price) * position.qty \
+            * (1 if position.perp_side == "BUY" else -1) if f2.qty_filled else 0.0
+        exit_fees = f1.fee_usd + f2.fee_usd
+        pnl = spot_pnl + perp_pnl - exit_fees
+        self.realized_pnl_usd += pnl
+        self.balance_usd += pnl
+        position.status = "CLOSED"
+        return {"spot_pnl_usd": spot_pnl, "perp_pnl_usd": perp_pnl,
+                "exit_fees_usd": exit_fees, "funding_received_usd": position.funding_received_usd,
+                "net_pnl_usd": pnl + position.funding_received_usd}
