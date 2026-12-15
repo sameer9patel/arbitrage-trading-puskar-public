@@ -95,24 +95,42 @@ class PaperAccount:
 
     def close_position(self, position: PaperPosition, spot_book: OrderBook,
                        perp_book: OrderBook, costs: CostAssumptions | None = None) -> dict:
+        """Idempotent close (PR #2 finding 4).
+
+        A second call on a non-OPEN position is a no-op: it books no PnL,
+        charges no fees and creates no fills. Close legs use deterministic
+        order ids (per position) so even fill-level retries are idempotent.
+        Partial close fills book PnL only on the filled quantity and leave
+        the position UNMATCHED for operator handling — never silently CLOSED.
+        """
+        if position.status != "OPEN":
+            return {"spot_pnl_usd": 0.0, "perp_pnl_usd": 0.0, "exit_fees_usd": 0.0,
+                    "funding_received_usd": position.funding_received_usd,
+                    "net_pnl_usd": 0.0, "already_closed": True,
+                    "position_status": position.status}
         costs = costs or CostAssumptions()
         spot_close_side = "SELL" if position.spot_side == "BUY" else "BUY"
         perp_close_side = "SELL" if position.perp_side == "BUY" else "BUY"
-        f1 = self.simulate_leg(_new_id("close-spot"), position.symbol, "spot",
+        f1 = self.simulate_leg(f"close:{position.position_id}:spot", position.symbol, "spot",
                                spot_close_side, position.qty, spot_book, costs)
-        f2 = self.simulate_leg(_new_id("close-perp"), position.symbol, "perp",
+        f2 = self.simulate_leg(f"close:{position.position_id}:perp", position.symbol, "perp",
                                perp_close_side, position.qty, perp_book, costs)
-        # PnL: spot leg + perp leg (signed by original side), minus exit fees,
-        # plus funding already credited to balance during the hold.
-        spot_pnl = (f1.avg_price - position.spot_entry_price) * position.qty \
+        # PnL on FILLED quantities only (signed by original side), minus exit fees.
+        # Funding was already credited to balance during the hold; net_pnl_usd
+        # reports PnL + funding once, here at first close only.
+        spot_pnl = (f1.avg_price - position.spot_entry_price) * f1.qty_filled \
             * (1 if position.spot_side == "BUY" else -1) if f1.qty_filled else 0.0
-        perp_pnl = (f2.avg_price - position.perp_entry_price) * position.qty \
+        perp_pnl = (f2.avg_price - position.perp_entry_price) * f2.qty_filled \
             * (1 if position.perp_side == "BUY" else -1) if f2.qty_filled else 0.0
         exit_fees = f1.fee_usd + f2.fee_usd
         pnl = spot_pnl + perp_pnl - exit_fees
         self.realized_pnl_usd += pnl
         self.balance_usd += pnl
-        position.status = "CLOSED"
+        fully_closed = (f1.qty_filled >= position.qty - 1e-12
+                        and f2.qty_filled >= position.qty - 1e-12)
+        position.status = "CLOSED" if fully_closed else "UNMATCHED"
         return {"spot_pnl_usd": spot_pnl, "perp_pnl_usd": perp_pnl,
                 "exit_fees_usd": exit_fees, "funding_received_usd": position.funding_received_usd,
-                "net_pnl_usd": pnl + position.funding_received_usd}
+                "net_pnl_usd": pnl + position.funding_received_usd,
+                "already_closed": False, "position_status": position.status,
+                "fully_closed": fully_closed}

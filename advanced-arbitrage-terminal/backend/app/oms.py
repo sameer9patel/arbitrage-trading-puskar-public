@@ -1,11 +1,22 @@
 """Order Management System: two-leg execution state machine (paper only).
 
 States: PENDING -> LEG1_FILLED -> COMPLETE
-                       \\-> UNMATCHED -> HEDGING -> CLOSED_OUT | ESCALATED
-Key rule: if leg 1 fills and leg 2 fails/partials, exposure is detected,
-a controlled hedge (reverse leg 1) is attempted, stale intent is cancelled,
-and anything still unhedged beyond the risk limit escalates. No blind retries:
-a repeated client_order_id returns the original result.
+                       \\-> UNMATCHED -> HEDGING -> COMPLETE | CLOSED_OUT | ESCALATED
+                                  \\-> CANCELLED (leg 1 rejected)
+
+Safety rules (PR #2 review, findings 1 & 3):
+- Either leg may partially fill. The *matched* quantity becomes a paper
+  position; the *residual* on whichever leg over-filled is hedged by
+  reversing that leg (correct market, opposite side, positive quantity).
+- A pair is only COMPLETE/CLOSED_OUT when the residual unhedged quantity
+  is zero. Otherwise it is ESCALATED with `residual_unhedged_qty` recorded
+  — exposure is never silently dropped.
+- Recovery is explicit and controlled: `recover_unmatched` re-attempts the
+  hedge for the recorded residual only (no blind re-execution of legs).
+- Scenario B (short spot / long perp) requires verified spot-borrowing
+  capability (`allow_short_spot=True`); default is blocked.
+- Unknown scenarios and non-positive quantities are rejected.
+- A repeated client_order_id returns the original result (idempotent).
 """
 from __future__ import annotations
 
@@ -13,6 +24,9 @@ from dataclasses import dataclass, field
 
 from .calculations import CostAssumptions, OrderBook
 from .paper import PaperAccount, PaperFill, PaperPosition, _new_id
+
+ALLOWED_SCENARIOS = {"A_LONG_SPOT_SHORT_PERP", "B_SHORT_SPOT_LONG_PERP"}
+_EPS = 1e-9
 
 
 @dataclass
@@ -27,6 +41,12 @@ class PairOrder:
     state: str = "PENDING"
     position: PaperPosition | None = None
     notes: list[str] = field(default_factory=list)
+    # Residual (unmatched) tracking — leg1_qty - leg2_qty, signed.
+    unmatched_qty: float = 0.0
+    residual_unhedged_qty: float = 0.0
+    hedge_market: str | None = None     # market of the over-filled leg
+    hedge_side: str | None = None       # opposite side to execute for the hedge
+    hedge_attempts: int = 0
 
 
 class OMS:
@@ -35,12 +55,74 @@ class OMS:
         self.pairs: dict[str, PairOrder] = {}
         self._by_client_id: dict[str, PairOrder] = {}
 
+    # --- helpers -------------------------------------------------------------
+    def _open_position(self, pair: PairOrder, m1: str, s1: str, s2: str,
+                       matched_qty: float, leg1: PaperFill, leg2: PaperFill,
+                       now_ms: int) -> PaperPosition:
+        # Fees pro-rated to the matched portion of each fill.
+        fees = 0.0
+        if leg1.qty_filled > 0:
+            fees += leg1.fee_usd * (matched_qty / leg1.qty_filled)
+        if leg2.qty_filled > 0:
+            fees += leg2.fee_usd * (matched_qty / leg2.qty_filled)
+        position = PaperPosition(
+            position_id=_new_id("pos"), symbol=pair.symbol, scenario=pair.scenario,
+            qty=matched_qty,
+            spot_side=s1 if m1 == "spot" else s2,
+            perp_side=s2 if m1 == "spot" else s1,
+            spot_entry_price=leg1.avg_price if m1 == "spot" else leg2.avg_price,
+            perp_entry_price=leg1.avg_price if m1 == "perp" else leg2.avg_price,
+            entry_fees_usd=fees, opened_at_ms=now_ms)
+        self.account.positions.append(position)
+        pair.position = position
+        return position
+
+    def _attempt_hedge(self, pair: PairOrder, residual_qty: float,
+                       spot_book: OrderBook, perp_book: OrderBook,
+                       costs: CostAssumptions) -> PaperFill | None:
+        """Reverse the over-filled leg for `residual_qty` (>0). Never negative."""
+        if residual_qty <= _EPS or pair.hedge_market is None or pair.hedge_side is None:
+            return None
+        pair.hedge_attempts += 1
+        book = spot_book if pair.hedge_market == "spot" else perp_book
+        fill = self.account.simulate_leg(
+            f"{pair.client_order_id}:hedge:{pair.hedge_attempts}", pair.symbol,
+            pair.hedge_market, pair.hedge_side, residual_qty, book, costs)
+        pair.hedge_fill = fill
+        return fill
+
+    def _settle_state(self, pair: PairOrder, residual_qty: float) -> PairOrder:
+        hedge_qty = pair.hedge_fill.qty_filled if pair.hedge_fill else 0.0
+        pair.residual_unhedged_qty = max(0.0, abs(residual_qty) - hedge_qty)
+        if pair.residual_unhedged_qty <= _EPS:
+            if pair.position is not None:
+                pair.state = "COMPLETE"
+                pair.notes.append("Residual fully hedged; matched quantity held as position.")
+            else:
+                pair.state = "CLOSED_OUT"
+                pair.notes.append("Hedge filled; net exposure flattened. No position opened.")
+        else:
+            pair.state = "ESCALATED"
+            pair.notes.append(
+                f"Hedge filled {hedge_qty} of {abs(residual_qty)}; "
+                f"{pair.residual_unhedged_qty:.6f} {pair.symbol} remains UNHEDGED — "
+                "escalated to operator / emergency risk handling. Use recover_unmatched().")
+        return pair
+
+    # --- execution -------------------------------------------------------------
     def execute_pair(self, *, client_order_id: str, symbol: str, scenario: str,
                      qty: float, spot_book: OrderBook, perp_book: OrderBook,
                      costs: CostAssumptions | None = None,
-                     now_ms: int = 0) -> PairOrder:
+                     now_ms: int = 0, allow_short_spot: bool = False) -> PairOrder:
         if client_order_id in self._by_client_id:  # idempotency / duplicate protection
             return self._by_client_id[client_order_id]
+        if scenario not in ALLOWED_SCENARIOS:
+            raise ValueError(f"Unknown scenario {scenario!r}; allowed: {sorted(ALLOWED_SCENARIOS)}")
+        if scenario == "B_SHORT_SPOT_LONG_PERP" and not allow_short_spot:
+            raise PermissionError(
+                "Scenario B (short spot) blocked: spot borrowing not verified for this adapter.")
+        if qty <= 0:
+            raise ValueError("qty must be positive")
         costs = costs or CostAssumptions()
         pair = PairOrder(pair_id=_new_id("pair"), client_order_id=client_order_id,
                          symbol=symbol, scenario=scenario)
@@ -49,12 +131,12 @@ class OMS:
 
         if scenario == "B_SHORT_SPOT_LONG_PERP":
             leg_defs = [("spot", "SELL"), ("perp", "BUY")]
-        else:  # default A
+        else:
             leg_defs = [("spot", "BUY"), ("perp", "SELL")]
-
         (m1, s1), (m2, s2) = leg_defs
         book1 = spot_book if m1 == "spot" else perp_book
         book2 = spot_book if m2 == "spot" else perp_book
+
         pair.leg1 = self.account.simulate_leg(f"{client_order_id}:leg1", symbol, m1, s1, qty, book1, costs)
         if pair.leg1.status == "REJECTED" or pair.leg1.qty_filled <= 0:
             pair.state = "CANCELLED"
@@ -65,35 +147,61 @@ class OMS:
         pair.leg2 = self.account.simulate_leg(f"{client_order_id}:leg2", symbol, m2, s2, qty, book2, costs)
 
         matched_qty = min(pair.leg1.qty_filled, pair.leg2.qty_filled)
-        if pair.leg2.status == "FILLED" and matched_qty >= qty - 1e-12:
-            pair.position = PaperPosition(
-                position_id=_new_id("pos"), symbol=symbol, scenario=scenario, qty=matched_qty,
-                spot_side=s1 if m1 == "spot" else s2, perp_side=s2 if m2 == "perp" else s1,
-                spot_entry_price=pair.leg1.avg_price if m1 == "spot" else pair.leg2.avg_price,
-                perp_entry_price=pair.leg1.avg_price if m1 == "perp" else pair.leg2.avg_price,
-                entry_fees_usd=pair.leg1.fee_usd + pair.leg2.fee_usd, opened_at_ms=now_ms)
-            # Account for any over-fill on leg1 beyond the matched qty as immediate exposure note.
-            self.account.positions.append(pair.position)
+        residual = pair.leg1.qty_filled - pair.leg2.qty_filled  # signed; + = leg1 over-filled
+        pair.unmatched_qty = residual
+
+        if (pair.leg1.status == "FILLED" and pair.leg2.status == "FILLED"
+                and matched_qty >= qty - 1e-12):
+            self._open_position(pair, m1, s1, s2, matched_qty, pair.leg1, pair.leg2, now_ms)
             pair.state = "COMPLETE"
             return pair
 
-        # --- unmatched / partial second leg: controlled hedge, never blind retry ---
+        # --- partial / failed leg: matched portion + controlled residual hedge ---
         pair.state = "UNMATCHED"
-        unmatched = pair.leg1.qty_filled - pair.leg2.qty_filled
         pair.notes.append(
-            f"Leg 2 {pair.leg2.status} (filled {pair.leg2.qty_filled} of {qty}); "
-            f"unmatched exposure {unmatched:.6f} {symbol}. Attempting controlled hedge of leg 1.")
-        hedge_side = "SELL" if s1 == "BUY" else "BUY"
-        pair.hedge_fill = self.account.simulate_leg(
-            f"{client_order_id}:hedge", symbol, m1, hedge_side, unmatched, book1, costs)
-        if pair.hedge_fill.qty_filled >= unmatched - 1e-9:
-            pair.state = "CLOSED_OUT"
-            pair.notes.append("Hedge filled; net exposure flattened. No position opened.")
-        else:
-            pair.state = "ESCALATED"
-            pair.notes.append(
-                f"Hedge only filled {pair.hedge_fill.qty_filled} of {unmatched}; "
-                "remaining exposure escalated to operator / emergency risk handling.")
+            f"Leg fills: leg1 {pair.leg1.status} {pair.leg1.qty_filled}, "
+            f"leg2 {pair.leg2.status} {pair.leg2.qty_filled} of {qty} requested; "
+            f"matched {matched_qty:.6f}, signed residual {residual:.6f} {symbol}.")
+        if matched_qty > _EPS:
+            self._open_position(pair, m1, s1, s2, matched_qty, pair.leg1, pair.leg2, now_ms)
+
+        if abs(residual) > _EPS:
+            # Hedge whichever leg over-filled, reversing that leg's side.
+            if residual > 0:
+                pair.hedge_market, over_side = m1, s1
+            else:
+                pair.hedge_market, over_side = m2, s2
+            pair.hedge_side = "SELL" if over_side == "BUY" else "BUY"
+            pair.state = "HEDGING"
+            self._attempt_hedge(pair, abs(residual), spot_book, perp_book, costs)
+        return self._settle_state(pair, residual)
+
+    def recover_unmatched(self, pair_id: str, *, spot_book: OrderBook,
+                          perp_book: OrderBook,
+                          costs: CostAssumptions | None = None) -> PairOrder:
+        """Controlled recovery: re-attempt hedge for the recorded residual only.
+
+        Only valid for ESCALATED pairs. Legs are never re-executed and no
+        blind retry occurs — each recovery attempt gets a new hedge order id.
+        """
+        pair = self.pairs.get(pair_id)
+        if pair is None:
+            raise KeyError(f"Unknown pair_id {pair_id!r}")
+        if pair.state != "ESCALATED":
+            return pair
+        costs = costs or CostAssumptions()
+        remaining = pair.residual_unhedged_qty
+        # Prior hedge attempts already filled part; hedge only what remains.
+        self._attempt_hedge(pair, remaining, spot_book, perp_book, costs)
+        pair.residual_unhedged_qty = max(
+            0.0, remaining - (pair.hedge_fill.qty_filled if pair.hedge_fill else 0.0))
+        pair.notes.append(
+            f"Recovery attempt {pair.hedge_attempts}: hedged "
+            f"{pair.hedge_fill.qty_filled if pair.hedge_fill else 0.0} more; "
+            f"residual now {pair.residual_unhedged_qty:.6f}.")
+        if pair.residual_unhedged_qty <= _EPS:
+            pair.state = "COMPLETE" if pair.position is not None else "CLOSED_OUT"
+            pair.notes.append("Recovery hedge completed; exposure resolved.")
         return pair
 
     def reconcile(self) -> dict:
@@ -108,4 +216,8 @@ class OMS:
             "oms_complete_pairs": len(complete),
             "consistent": len(open_pos) == len([p for p in complete if p.position and p.position.status == "OPEN"]),
             "escalated_pairs": [p.pair_id for p in self.pairs.values() if p.state == "ESCALATED"],
+            "unhedged_pairs": [
+                {"pair_id": p.pair_id, "residual_unhedged_qty": p.residual_unhedged_qty}
+                for p in self.pairs.values() if p.residual_unhedged_qty > _EPS
+            ],
         }

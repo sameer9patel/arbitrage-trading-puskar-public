@@ -42,15 +42,20 @@ def test_duplicate_client_order_id_is_idempotent():
 
 
 def test_failed_second_leg_triggers_controlled_hedge_not_blind_retry():
+    # PR #2 finding 1 fix: partial leg 2 now opens a position for the MATCHED
+    # quantity only (0.01) and hedges the residual (0.09) — never naked,
+    # never silently dropped. (Previously: no position, residual-only hedge,
+    # matched legs orphaned.)
     thin_perp = book("BTCUSDT", [(100_500, 0.01)], [(100_600, 0.01)])  # only 0.01 depth
     acct = PaperAccount()
     oms = OMS(acct)
     pair = oms.execute_pair(client_order_id="partial", symbol="BTCUSDT",
                             scenario="A_LONG_SPOT_SHORT_PERP", qty=0.1,
                             spot_book=SPOT, perp_book=thin_perp)
-    assert pair.state in {"CLOSED_OUT", "ESCALATED"}
-    assert pair.hedge_fill is not None  # hedge was attempted
-    assert pair.position is None        # no half-open paper position left behind
+    assert pair.state == "COMPLETE"          # residual fully hedged
+    assert pair.hedge_fill is not None and pair.hedge_fill.qty_filled > 0.09 - 1e-9
+    assert pair.position is not None and abs(pair.position.qty - 0.01) < 1e-9
+    assert pair.residual_unhedged_qty <= 1e-9
 
 
 def test_risk_blocks_and_daily_loss_circuit_breaker_trips():

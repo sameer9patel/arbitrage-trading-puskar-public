@@ -30,8 +30,17 @@ class Settings:
     # Mutating endpoints require this header when set. Never sent to a browser
     # as an exchange secret; exchange keys are never returned by the API.
     admin_token: str = field(default_factory=lambda: os.getenv("AAT_ADMIN_TOKEN", ""))
+    # AAT_ENV=production (set by docker-compose) or a PostgreSQL database URL
+    # marks a deployed/production process: mutating endpoints then FAIL CLOSED
+    # when AAT_ADMIN_TOKEN is unset (PR #2 finding 5).
+    environment: str = field(default_factory=lambda: os.getenv("AAT_ENV", "development").lower())
     host: str = field(default_factory=lambda: os.getenv("AAT_HOST", "0.0.0.0"))
     port: int = field(default_factory=lambda: int(os.getenv("AAT_PORT", "18101")))
+
+    @property
+    def is_production(self) -> bool:
+        return self.environment in {"production", "prod"} or \
+            self.database_url.startswith(("postgresql", "postgres"))
 
     def require_paper(self) -> None:
         if self.trading_mode != "PAPER" or self.live_trading_enabled:

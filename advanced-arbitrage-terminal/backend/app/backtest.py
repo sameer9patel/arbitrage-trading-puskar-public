@@ -10,6 +10,15 @@ import statistics
 from dataclasses import dataclass
 
 
+def _finite(value: float, default: float = 0.0) -> float:
+    """JSON responses must never contain NaN/Infinity (PR #2 finding 7)."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return default
+    return v if math.isfinite(v) else default
+
+
 @dataclass
 class Bar:
     ts_ms: int
@@ -29,12 +38,24 @@ class BacktestResult:
     win_rate_pct: float
     max_drawdown_usd: float
     sharpe: float
-    profit_factor: float
+    # None when there are wins but zero losses (profit factor is undefined,
+    # not infinite) — never emit inf/NaN into JSON.
+    profit_factor: float | None
     avg_holding_bars: float
     funding_income_usd: float
     fees_usd: float
     trade_pnls_usd: list[float]
     disclaimer: str = "Historical simulation only. Past simulated results do not predict live performance."
+
+    def __post_init__(self) -> None:
+        for name in ("total_pnl_usd", "net_roi_pct", "win_rate_pct",
+                     "max_drawdown_usd", "sharpe", "avg_holding_bars",
+                     "funding_income_usd", "fees_usd"):
+            setattr(self, name, _finite(getattr(self, name)))
+        if self.profit_factor is not None:
+            self.profit_factor = _finite(self.profit_factor) \
+                if math.isfinite(float(self.profit_factor)) else None
+        self.trade_pnls_usd = [_finite(p) for p in self.trade_pnls_usd]
 
 
 def run_backtest(bars: list[Bar], *, notional_usd: float = 10_000.0,
@@ -97,14 +118,17 @@ def run_backtest(bars: list[Bar], *, notional_usd: float = 10_000.0,
     daily_sharpe = 0.0
     if len(pnls) > 1 and statistics.pstdev(pnls) > 0:
         daily_sharpe = statistics.mean(pnls) / statistics.pstdev(pnls) * math.sqrt(len(pnls))
-    pf = (sum(wins) / abs(sum(losses))) if losses and sum(losses) != 0 else (float("inf") if wins else 0.0)
+    # All-winning backtest: profit factor is undefined -> None (JSON null),
+    # never float("inf") which Starlette refuses to serialize.
+    pf: float | None = (sum(wins) / abs(sum(losses))) if losses and sum(losses) != 0 \
+        else (None if wins else 0.0)
     return BacktestResult(
         bars=len(bars), price_kind=bars[0].price_kind, trades=len(pnls),
         total_pnl_usd=round(total, 2),
         net_roi_pct=round(total / notional_usd * 100, 4) if notional_usd else 0.0,
         win_rate_pct=round(len(wins) / len(pnls) * 100, 2) if pnls else 0.0,
         max_drawdown_usd=round(max_dd, 2), sharpe=round(daily_sharpe, 4),
-        profit_factor=round(pf, 4) if pf != float("inf") else pf,
+        profit_factor=round(pf, 4) if pf is not None else None,
         avg_holding_bars=round(statistics.mean(holding), 2) if holding else 0.0,
         funding_income_usd=round(funding_total, 2), fees_usd=round(fees_total, 2),
         trade_pnls_usd=[round(p, 2) for p in pnls],
