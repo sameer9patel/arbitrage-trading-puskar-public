@@ -25,14 +25,18 @@ from .cache import SpotCache
 from .calculations import CostAssumptions, FeeSchedule, book_is_stale, evaluate
 from .config import settings
 from .exchange_adapters import BinancePublicAdapter, allow_short_spot
-from .oms import ALLOWED_SCENARIOS, OMS
+from .oms import ALLOWED_SCENARIOS, OMS, PairOrder
 from .paper import PaperAccount
-from .persistence import AatRepository, build_repository
+from .persistence import AatRepository, build_repository, hydrate_account
 from .risk import RiskLimits, RiskState
 
 log = logging.getLogger(__name__)
 
-account = PaperAccount(balance_usd=100_000.0)
+# Stable account identity (Phase 4J): a fixed id lets startup hydration
+# recover the persisted paper account across restarts. The balance is the
+# initial 100k; in production deployments hydration overwrites it from
+# PostgreSQL during lifespan startup.
+account = PaperAccount(account_id=settings.paper_account_id, balance_usd=100_000.0)
 oms = OMS(account)
 risk = RiskState()
 adapter = BinancePublicAdapter()
@@ -45,15 +49,29 @@ _started = time.time()
 async def lifespan(app: FastAPI):
     global repo
     repo = build_repository(settings.database_url)
-    # Resync durable funding-settlement keys into the in-memory set so
-    # duplicate protection survives restarts even before the first
-    # repository check (the repository remains the durable source of truth).
+    # Startup recovery (Phase 4J): in production deployments (AAT_ENV=
+    # production or a PostgreSQL URL) hydrate the paper account from the
+    # database — creating the initial row exactly once on first startup —
+    # so balance, positions, fills and funding keys survive restarts.
+    # Local dev (SQLite) keeps the legacy in-memory behaviour for backward
+    # compatibility. A database outage must not crash startup: hydration
+    # failure is logged and the in-memory account is used.
     if repo is not None and repo.connected:
         try:
-            account._funding_settlements.update(
-                repo.load_funding_settlement_keys(account.account_id))
+            if settings.is_production:
+                if hydrate_account(account, repo, settings.paper_account_id):
+                    # Phase 4L: rebuild derived OMS/risk state from the
+                    # hydrated records so counters and pair recovery are
+                    # correct after a restart.
+                    _rebuild_risk_counters()
+                    restored = _restore_pairs()
+                    log.info("AAT paper account %s hydrated from database "
+                             "(%d pairs restored)", account.account_id, restored)
+            else:
+                account._funding_settlements.update(
+                    repo.load_funding_settlement_keys(account.account_id))
         except Exception as exc:
-            log.warning("AAT funding-settlement resync failed (%s)", type(exc).__name__)
+            log.warning("AAT startup hydration/resync failed (%s)", type(exc).__name__)
     yield
 
 
@@ -85,30 +103,104 @@ def _check_admin(token: str | None) -> None:
                         detail="Endpoint disabled: AAT_ADMIN_TOKEN is not set in production")
 
 
-# --- persistence helpers (best-effort; health reports the true state) ----------
+# --- persistence helpers -------------------------------------------------------
+# Phase 4J: a failed write must never silently report a successful mutation.
+# When a repository is configured, writes are attempted; failures are logged
+# and, in production deployments, surfaced to the caller as HTTP 503 (the
+# mutation's in-memory effect is idempotent, so a client retry re-persists
+# safely). Local dev keeps the legacy best-effort behaviour.
+def _persist_guard(what: str) -> bool:
+    """True if persistence should proceed; raises 503 in production when a
+    configured repository is unavailable."""
+    if repo is None:
+        return False
+    if not repo.connected:
+        if settings.is_production:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Paper-state persistence unavailable ({what}); mutation not confirmed durable")
+        log.warning("AAT persist %s skipped: repository not connected", what)
+        return False
+    return True
+
+
+def _persist_failed(what: str, exc: Exception) -> None:
+    log.warning("AAT persist %s failed (%s)", what, type(exc).__name__)
+    if settings.is_production:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Paper-state persistence failed ({what}); mutation not confirmed durable")
+
+
 def _persist_account() -> None:
-    if repo is None or not repo.connected:
+    if not _persist_guard("account"):
         return
     try:
         repo.upsert_account(account)
     except Exception as exc:
-        log.warning("AAT persist account failed (%s)", type(exc).__name__)
+        _persist_failed("account", exc)
 
 
 def _persist_fill(fill) -> None:
-    if fill is not None and repo is not None and repo.connected:
-        try:
-            repo.save_fill(account.account_id, fill)
-        except Exception as exc:
-            log.warning("AAT persist fill failed (%s)", type(exc).__name__)
+    if fill is None or not _persist_guard("fill"):
+        return
+    try:
+        repo.save_fill(account.account_id, fill)
+    except Exception as exc:
+        _persist_failed("fill", exc)
 
 
 def _persist_position(position) -> None:
-    if position is not None and repo is not None and repo.connected:
-        try:
-            repo.save_position(account.account_id, position)
-        except Exception as exc:
-            log.warning("AAT persist position failed (%s)", type(exc).__name__)
+    if position is None or not _persist_guard("position"):
+        return
+    try:
+        repo.save_position(account.account_id, position)
+    except Exception as exc:
+        _persist_failed("position", exc)
+
+
+def _rebuild_risk_counters() -> None:
+    """Phase 4L: derive risk counters from current account positions.
+
+    Pure assignment (never +=), so repeated hydration cannot double-count;
+    CLOSED/UNMATCHED positions are excluded from open exposure.
+    """
+    open_positions = [p for p in account.positions if p.status == "OPEN"]
+    risk.open_positions = len(open_positions)
+    risk.allocated_capital_usd = sum(p.qty * p.spot_entry_price for p in open_positions)
+
+
+def _restore_pairs() -> int:
+    """Phase 4L: rebuild OMS pair state from durable pair rows.
+
+    Restored pairs link to the same PaperFill/PaperPosition objects that
+    hydration rebuilt, and re-register their client_order_id — so a
+    post-restart retry cannot re-execute legs, and ESCALATED pairs remain
+    recoverable via the recover endpoint.
+    """
+    if repo is None or not repo.connected:
+        return 0
+    fills_by_id = account._orders
+    positions_by_id = {p.position_id: p for p in account.positions}
+    restored = 0
+    for r in repo.load_pairs(account.account_id):
+        pair = PairOrder(
+            pair_id=r["pair_id"], client_order_id=r["client_order_id"],
+            symbol=r["symbol"], scenario=r["scenario"],
+            leg1=fills_by_id.get(r["leg1_order_id"]) if r["leg1_order_id"] else None,
+            leg2=fills_by_id.get(r["leg2_order_id"]) if r["leg2_order_id"] else None,
+            hedge_fill=fills_by_id.get(r["hedge_order_id"]) if r["hedge_order_id"] else None,
+            state=r["state"],
+            position=positions_by_id.get(r["position_id"]) if r["position_id"] else None,
+            notes=list(r["notes"] or []),
+            unmatched_qty=float(r["unmatched_qty"] or 0.0),
+            residual_unhedged_qty=float(r["residual_unhedged_qty"] or 0.0),
+            hedge_market=r["hedge_market"], hedge_side=r["hedge_side"],
+            hedge_attempts=int(r["hedge_attempts"] or 0), created=False)
+        oms.pairs[pair.pair_id] = pair
+        oms._by_client_id[pair.client_order_id] = pair
+        restored += 1
+    return restored
 
 
 def _persist_pair(pair) -> None:
@@ -116,12 +208,17 @@ def _persist_pair(pair) -> None:
     for fill in (pair.leg1, pair.leg2, pair.hedge_fill):
         _persist_fill(fill)
     _persist_position(pair.position)
-    if repo is not None and repo.connected:
+    if _persist_guard("pair"):
+        try:
+            repo.save_pair(account.account_id, pair)
+        except Exception as exc:
+            _persist_failed("pair", exc)
+    if _persist_guard("audit"):
         try:
             repo.audit("pair_executed", {"pair_id": pair.pair_id, "state": pair.state,
                                          "client_order_id": pair.client_order_id})
         except Exception as exc:
-            log.warning("AAT persist audit failed (%s)", type(exc).__name__)
+            _persist_failed("audit", exc)
 
 
 def scan(symbols: list[str], notional_usd: float, settlements: int, *, use_cache: bool = False) -> list[dict]:
@@ -228,19 +325,26 @@ def paper_pair(req: PairRequest, x_aat_token: str | None = Header(default=None))
     ok, reasons = risk.check_new_trade(notional_usd=req.notional_usd, book_depth_usd=depth_usd, slippage_bps=2.0)
     if not ok:
         raise HTTPException(status_code=403, detail={"risk_blocked": reasons})
-    try:
-        pair = oms.execute_pair(client_order_id=req.client_order_id, symbol=req.symbol,
-                                scenario=req.scenario, qty=qty, spot_book=spot, perp_book=perp,
-                                now_ms=int(time.time() * 1000),
-                                allow_short_spot=allow_short_spot(adapter.name))
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc))
-    if pair.state == "COMPLETE" and pair.position:
-        risk.open_positions += 1
-        risk.allocated_capital_usd += pair.position.qty * pair.position.spot_entry_price
-    if pair.state == "ESCALATED" and pair.residual_unhedged_qty > 0:
-        ref_price = (spot.best_bid + perp.best_bid) / 2 or spot.best_bid or perp.best_bid
-        risk.unhedged_exposure_usd += pair.residual_unhedged_qty * ref_price
+    # Phase 4N.1: execution + create-only counter increments run atomically
+    # under the OMS lock. Without this, a concurrent replay could flip
+    # pair.created to False before the creating thread reads it (lost
+    # increment), and two creators could both increment.
+    with oms.lock:
+        try:
+            pair = oms.execute_pair(client_order_id=req.client_order_id, symbol=req.symbol,
+                                    scenario=req.scenario, qty=qty, spot_book=spot, perp_book=perp,
+                                    now_ms=int(time.time() * 1000),
+                                    allow_short_spot=allow_short_spot(adapter.name))
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
+        # Phase 4N (P1-B): risk counters move only for a genuinely new pair —
+        # never for an idempotent replay (same-process or post-restart).
+        if pair.created and pair.state == "COMPLETE" and pair.position:
+            risk.open_positions += 1
+            risk.allocated_capital_usd += pair.position.qty * pair.position.spot_entry_price
+        if pair.created and pair.state == "ESCALATED" and pair.residual_unhedged_qty > 0:
+            ref_price = (spot.best_bid + perp.best_bid) / 2 or spot.best_bid or perp.best_bid
+            risk.unhedged_exposure_usd += pair.residual_unhedged_qty * ref_price
     _persist_pair(pair)
     return {"pair_id": pair.pair_id, "state": pair.state, "notes": pair.notes,
             "leg1": asdict(pair.leg1) if pair.leg1 else None, "leg2": asdict(pair.leg2) if pair.leg2 else None,
@@ -271,12 +375,18 @@ def close_paper_position(position_id: str, x_aat_token: str | None = Header(defa
         perp = adapter.fetch_book(position.symbol, "perp")
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Market data unavailable: {type(exc).__name__}")
-    allocated = position.qty * position.spot_entry_price
-    result = account.close_position(position, spot, perp)
-    if not result["already_closed"]:
-        risk.record_realized_pnl(result["net_pnl_usd"])
-        risk.open_positions = max(0, risk.open_positions - 1)
-        risk.allocated_capital_usd = max(0.0, risk.allocated_capital_usd - allocated)
+    # Phase 4N.2: serialize close execution + risk-counter updates under the
+    # OMS lock. Without it, concurrent closes of the same position can all
+    # pass the OPEN check in PaperAccount.close_position and execute the
+    # close repeatedly (duplicate fills/fees/PnL, repeated risk updates).
+    # Market-data fetch above stays outside the lock (network I/O).
+    with oms.lock:
+        allocated = position.qty * position.spot_entry_price
+        result = account.close_position(position, spot, perp)
+        if not result["already_closed"]:
+            risk.record_realized_pnl(result["net_pnl_usd"])
+            risk.open_positions = max(0, risk.open_positions - 1)
+            risk.allocated_capital_usd = max(0.0, risk.allocated_capital_usd - allocated)
     _persist_position(position)
     _persist_account()
     return {"position_id": position.position_id, "status": position.status, **result}
@@ -327,20 +437,30 @@ def apply_position_funding(position_id: str, req: FundingRequest,
         if duplicate:
             account._funding_settlements.add(key)  # resync memory from durable ledger
     received = 0.0
-    applied = False
-    if not duplicate:
-        received = account.apply_funding(position, req.funding_rate, req.perp_price,
-                                         settlement_id=settlement_id)
-        # apply_funding records the key only for an OPEN position; mirror
-        # exactly what was applied into the durable ledger.
-        applied = position.status == "OPEN"
-    if applied and repo is not None and repo.connected:
-        try:
-            repo.record_funding_settlement(account.account_id, position.position_id,
-                                           settlement_id, req.funding_rate,
-                                           req.perp_price, received)
-        except Exception as exc:
-            log.warning("AAT persist funding settlement failed (%s)", type(exc).__name__)
+    if not duplicate and position.status == "OPEN":
+        # Phase 4L record-first ordering: the durable ledger row is written
+        # BEFORE any balance moves. Ledger failure in production 503s with
+        # zero balance effect (safe retry with the same settlement_id); a
+        # crash after the ledger commit is repaired exactly once by the
+        # hydration reconciliation in persistence.hydrate_account. A
+        # settlement therefore can never credit twice. (Amount mirrors
+        # PaperAccount.apply_funding's formula exactly.)
+        if repo is not None and repo.connected:
+            amount = (-req.funding_rate if position.perp_side == "BUY"
+                      else req.funding_rate) * req.perp_price * position.qty
+            try:
+                recorded = repo.record_funding_settlement(
+                    account.account_id, position.position_id, settlement_id,
+                    req.funding_rate, req.perp_price, amount)
+            except Exception as exc:
+                _persist_failed("funding settlement", exc)  # raises in production
+                recorded = True  # dev legacy: in-memory only
+            if not recorded:
+                duplicate = True  # lost a concurrent-insert race: already applied
+                account._funding_settlements.add(key)
+        if not duplicate:
+            received = account.apply_funding(position, req.funding_rate, req.perp_price,
+                                             settlement_id=settlement_id)
     _persist_position(position)
     _persist_account()
     return {"position_id": position.position_id, "funding_received_usd": received,
@@ -361,12 +481,17 @@ def recover_pair(pair_id: str, x_aat_token: str | None = Header(default=None)):
         perp = adapter.fetch_book(pair.symbol, "perp")
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Market data unavailable: {type(exc).__name__}")
-    before = pair.residual_unhedged_qty
-    pair = oms.recover_unmatched(pair_id, spot_book=spot, perp_book=perp)
-    hedged_now = before - pair.residual_unhedged_qty
-    if hedged_now > 0:
-        ref_price = (spot.best_bid + perp.best_bid) / 2 or spot.best_bid or perp.best_bid
-        risk.unhedged_exposure_usd = max(0.0, risk.unhedged_exposure_usd - hedged_now * ref_price)
+    # Phase 4N.2: the before-read, recovery, and counter decrement must be
+    # atomic under the OMS lock — otherwise concurrent recoveries each read
+    # the pre-recovery residual and decrement the counter multiple times for
+    # one hedge. (recover_unmatched re-acquires the same RLock.)
+    with oms.lock:
+        before = pair.residual_unhedged_qty
+        pair = oms.recover_unmatched(pair_id, spot_book=spot, perp_book=perp)
+        hedged_now = before - pair.residual_unhedged_qty
+        if hedged_now > 0:
+            ref_price = (spot.best_bid + perp.best_bid) / 2 or spot.best_bid or perp.best_bid
+            risk.unhedged_exposure_usd = max(0.0, risk.unhedged_exposure_usd - hedged_now * ref_price)
     _persist_pair(pair)
     return {"pair_id": pair.pair_id, "state": pair.state, "notes": pair.notes,
             "residual_unhedged_qty": pair.residual_unhedged_qty,
