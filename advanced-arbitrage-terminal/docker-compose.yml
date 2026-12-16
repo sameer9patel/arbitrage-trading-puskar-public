@@ -1,8 +1,14 @@
 # Independent AAT stack — NEVER run this against the Pushkar project.
 # Project name, container names, network, volumes, DB and Redis are all AAT-owned.
 # Host ports 18101/18102 must be verified free on the VPS before deploy
-# (ss -lntp). Bind to localhost for operator diagnostics; public traffic
-# arrives via the AAT-only Cloudflare Tunnel (profile: tunnel), never via Pushkar Caddy.
+# (ss -lntp). Current production architecture (Phase 4Q): the EXISTING
+# Pushkar Caddy container (cryptoarb2 project) reverse-proxies
+# https://advanced-arbitrage.akpterminal.tech -> 172.21.0.1:18102
+# (aat-frontend below, bound to the cryptoarb2 bridge gateway so Caddy can
+# reach it same-bridge). Backend 127.0.0.1:18101 is loopback-only operator
+# diagnostics. The Cloudflare Tunnel connector (aat-cloudflared) is defined
+# but NOT active in this deployment (profile-gated, empty token) — public
+# traffic does NOT use it. DNS A advanced-arbitrage -> VPS is unchanged.
 name: advanced-arbitrage-terminal
 
 services:
@@ -114,10 +120,13 @@ services:
       timeout: 3s
       retries: 5
 
-  # AAT-only Cloudflare Tunnel connector. Profile-gated: starts only with
-  # `docker compose -p advanced-arbitrage-terminal --profile tunnel up -d`
+  # AAT-only Cloudflare Tunnel connector — DEFINED BUT NOT ACTIVE in the
+  # current production deployment (public traffic uses the existing Pushkar
+  # Caddy -> 172.21.0.1:18102 route; see header). Profile-gated: starts only
+  # with `docker compose -p advanced-arbitrage-terminal --profile tunnel up -d`
   # once AAT_TUNNEL_TOKEN is set in the VPS .env. Outbound-only; no host
   # ports; reaches the frontend as aat-frontend:8080 on aat-net only.
+  # Activating it requires separate approval (tunnel/DNS phase).
   aat-cloudflared:
     image: cloudflare/cloudflared:2026.12.0
     container_name: aat-cloudflared

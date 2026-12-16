@@ -72,6 +72,14 @@ async def lifespan(app: FastAPI):
                     repo.load_funding_settlement_keys(account.account_id))
         except Exception as exc:
             log.warning("AAT startup hydration/resync failed (%s)", type(exc).__name__)
+    elif settings.is_production:
+        # Phase 4Q (P1): production without a connected repository must be
+        # loud. Startup still succeeds (health must report the truth), but
+        # every paper-state mutation will fail closed with HTTP 503 via
+        # _require_persistence — nothing is silently accepted in-memory.
+        log.error("AAT production persistence UNAVAILABLE at startup "
+                  "(repo=%s); mutating paper endpoints will return 503",
+                  "None" if repo is None else "disconnected")
     yield
 
 
@@ -109,10 +117,35 @@ def _check_admin(token: str | None) -> None:
 # and, in production deployments, surfaced to the caller as HTTP 503 (the
 # mutation's in-memory effect is idempotent, so a client retry re-persists
 # safely). Local dev keeps the legacy best-effort behaviour.
+def _persistence_available() -> bool:
+    return repo is not None and repo.connected
+
+
+def _require_persistence(what: str) -> None:
+    """Phase 4Q (P1): pre-mutation fail-closed gate for paper-state endpoints.
+
+    In production a missing (repo is None) or disconnected repository must
+    refuse the mutation BEFORE any in-memory state changes — never silently
+    accept a production mutation without durable persistence. Local
+    development keeps the legacy in-memory behaviour. Read-only endpoints,
+    the kill switch, backtest and explain are deliberately not gated: they
+    persist no paper state (and the kill switch must stay operable during
+    a database outage).
+    """
+    if settings.is_production and not _persistence_available():
+        raise HTTPException(
+            status_code=503,
+            detail=f"Paper-state persistence unavailable ({what}); mutation refused")
+
+
 def _persist_guard(what: str) -> bool:
     """True if persistence should proceed; raises 503 in production when a
     configured repository is unavailable."""
     if repo is None:
+        if settings.is_production:  # Phase 4Q: None is unavailable, not "skip"
+            raise HTTPException(
+                status_code=503,
+                detail=f"Paper-state persistence unavailable ({what}); mutation not confirmed durable")
         return False
     if not repo.connected:
         if settings.is_production:
@@ -269,8 +302,13 @@ def scan(symbols: list[str], notional_usd: float, settlements: int, *, use_cache
 
 @app.get("/health")
 def health():
+    # Liveness stays HTTP 200 (compose/Docker healthcheck), but persistence
+    # availability is reported explicitly (Phase 4Q): in production a
+    # missing/disconnected repository means mutating endpoints return 503.
     return {"status": "ok", "mode": "PAPER", "live_trading_enabled": False,
-            "service": "advanced-arbitrage-terminal", "uptime_s": round(time.time() - _started, 1)}
+            "service": "advanced-arbitrage-terminal", "uptime_s": round(time.time() - _started, 1),
+            "persistence_connected": _persistence_available(),
+            "persistence_required": settings.is_production}
 
 
 @app.get("/api/system/health")
@@ -280,7 +318,8 @@ def system_health():
             "realized_pnl_today_usd": risk.realized_pnl_today_usd,
             "open_positions": risk.open_positions, "allocated_capital_usd": risk.allocated_capital_usd,
             "limits": asdict(risk.limits), "database_url_scheme": settings.database_url.split(":")[0],
-            "persistence_connected": bool(repo and repo.connected),
+            "persistence_connected": _persistence_available(),
+            "persistence_required": settings.is_production,
             "redis_configured": cache.configured, "redis_connected": cache.ping()}
 
 
@@ -312,6 +351,7 @@ def _check_scenario_gate(scenario: str) -> None:
 def paper_pair(req: PairRequest, x_aat_token: str | None = Header(default=None)):
     _check_admin(x_aat_token)
     settings.require_paper()
+    _require_persistence("pair")  # Phase 4Q: fail closed before any mutation
     _check_scenario_gate(req.scenario)
     try:
         spot = adapter.fetch_book(req.symbol, "spot")
@@ -322,14 +362,22 @@ def paper_pair(req: PairRequest, x_aat_token: str | None = Header(default=None))
     depth_usd = min(sum(l.price * l.qty for l in spot.bids), sum(l.price * l.qty for l in perp.bids))
     # Daily-loss breaker, kill switch, limits — every execution path goes
     # through this check with no bypass (findings 2 & 3).
-    ok, reasons = risk.check_new_trade(notional_usd=req.notional_usd, book_depth_usd=depth_usd, slippage_bps=2.0)
-    if not ok:
-        raise HTTPException(status_code=403, detail={"risk_blocked": reasons})
-    # Phase 4N.1: execution + create-only counter increments run atomically
-    # under the OMS lock. Without this, a concurrent replay could flip
-    # pair.created to False before the creating thread reads it (lost
-    # increment), and two creators could both increment.
+    # Phase 4R: the risk check runs INSIDE oms.lock, immediately before
+    # execution, so check + pair creation + counter increments are atomic
+    # w.r.t. other pair submissions. Previously check_new_trade read the
+    # counters outside the lock: two concurrent DISTINCT pairs could both
+    # pass against the same stale counter and jointly exceed
+    # max_open_positions (real limit bypass, reproduced in the 4R gate
+    # audit). Market-data fetch above stays outside the lock (no I/O under
+    # lock); persistence stays after lock release, as before.
+    # Phase 4N.1 (unchanged): execution + create-only counter increments
+    # atomically under the same lock, so a concurrent replay cannot flip
+    # pair.created before the creating thread reads it, and two creators
+    # cannot both increment.
     with oms.lock:
+        ok, reasons = risk.check_new_trade(notional_usd=req.notional_usd, book_depth_usd=depth_usd, slippage_bps=2.0)
+        if not ok:
+            raise HTTPException(status_code=403, detail={"risk_blocked": reasons})
         try:
             pair = oms.execute_pair(client_order_id=req.client_order_id, symbol=req.symbol,
                                     scenario=req.scenario, qty=qty, spot_book=spot, perp_book=perp,
@@ -367,6 +415,7 @@ def close_paper_position(position_id: str, x_aat_token: str | None = Header(defa
     into the daily-loss risk state exactly once (findings 2 & 4)."""
     _check_admin(x_aat_token)
     settings.require_paper()
+    _require_persistence("close")  # Phase 4Q: fail closed before any mutation
     position = _find_position(position_id)
     if position is None:
         raise HTTPException(status_code=404, detail="Position not found")
@@ -420,47 +469,57 @@ def apply_position_funding(position_id: str, req: FundingRequest,
     and changes neither balance nor cumulative funding."""
     _check_admin(x_aat_token)
     settings.require_paper()
+    _require_persistence("funding settlement")  # Phase 4Q: fail closed before any mutation
     position = _find_position(position_id)
     if position is None:
         raise HTTPException(status_code=404, detail="Position not found")
     settlement_id = req.settlement_id.strip()
     if not settlement_id:
         raise HTTPException(status_code=422, detail="settlement_id must be a non-empty exchange settlement identifier")
-    key = account.funding_key(position, settlement_id)
-    duplicate = account.has_seen_funding(key)
-    if not duplicate and repo is not None and repo.connected:
-        try:
-            duplicate = repo.funding_settlement_exists(position.position_id, settlement_id)
-        except Exception as exc:
-            log.warning("AAT funding dedup check failed (%s)", type(exc).__name__)
-            duplicate = False
-        if duplicate:
-            account._funding_settlements.add(key)  # resync memory from durable ledger
-    received = 0.0
-    if not duplicate and position.status == "OPEN":
-        # Phase 4L record-first ordering: the durable ledger row is written
-        # BEFORE any balance moves. Ledger failure in production 503s with
-        # zero balance effect (safe retry with the same settlement_id); a
-        # crash after the ledger commit is repaired exactly once by the
-        # hydration reconciliation in persistence.hydrate_account. A
-        # settlement therefore can never credit twice. (Amount mirrors
-        # PaperAccount.apply_funding's formula exactly.)
-        if repo is not None and repo.connected:
-            amount = (-req.funding_rate if position.perp_side == "BUY"
-                      else req.funding_rate) * req.perp_price * position.qty
+    # Phase 4R: dedup-check -> ledger-record -> apply sequence runs under
+    # oms.lock (same lock as pair execute / close / recover). Without it a
+    # concurrent close could land between the ledger commit and
+    # apply_funding: the row would be durably recorded but never credited
+    # in-memory, and hydration would later credit the balance without the
+    # realized/daily-PnL booking. Holding the lock makes check+record+apply
+    # atomic w.r.t. close; persistence stays after lock release (as in the
+    # other endpoints). RLock: re-entry from OMS internals is safe.
+    with oms.lock:
+        key = account.funding_key(position, settlement_id)
+        duplicate = account.has_seen_funding(key)
+        if not duplicate and repo is not None and repo.connected:
             try:
-                recorded = repo.record_funding_settlement(
-                    account.account_id, position.position_id, settlement_id,
-                    req.funding_rate, req.perp_price, amount)
+                duplicate = repo.funding_settlement_exists(position.position_id, settlement_id)
             except Exception as exc:
-                _persist_failed("funding settlement", exc)  # raises in production
-                recorded = True  # dev legacy: in-memory only
-            if not recorded:
-                duplicate = True  # lost a concurrent-insert race: already applied
-                account._funding_settlements.add(key)
-        if not duplicate:
-            received = account.apply_funding(position, req.funding_rate, req.perp_price,
-                                             settlement_id=settlement_id)
+                log.warning("AAT funding dedup check failed (%s)", type(exc).__name__)
+                duplicate = False
+            if duplicate:
+                account._funding_settlements.add(key)  # resync memory from durable ledger
+        received = 0.0
+        if not duplicate and position.status == "OPEN":
+            # Phase 4L record-first ordering: the durable ledger row is written
+            # BEFORE any balance moves. Ledger failure in production 503s with
+            # zero balance effect (safe retry with the same settlement_id); a
+            # crash after the ledger commit is repaired exactly once by the
+            # hydration reconciliation in persistence.hydrate_account. A
+            # settlement therefore can never credit twice. (Amount mirrors
+            # PaperAccount.apply_funding's formula exactly.)
+            if repo is not None and repo.connected:
+                amount = (-req.funding_rate if position.perp_side == "BUY"
+                          else req.funding_rate) * req.perp_price * position.qty
+                try:
+                    recorded = repo.record_funding_settlement(
+                        account.account_id, position.position_id, settlement_id,
+                        req.funding_rate, req.perp_price, amount)
+                except Exception as exc:
+                    _persist_failed("funding settlement", exc)  # raises in production
+                    recorded = True  # dev legacy: in-memory only
+                if not recorded:
+                    duplicate = True  # lost a concurrent-insert race: already applied
+                    account._funding_settlements.add(key)
+            if not duplicate:
+                received = account.apply_funding(position, req.funding_rate, req.perp_price,
+                                                 settlement_id=settlement_id)
     _persist_position(position)
     _persist_account()
     return {"position_id": position.position_id, "funding_received_usd": received,
@@ -473,6 +532,7 @@ def recover_pair(pair_id: str, x_aat_token: str | None = Header(default=None)):
     """Controlled hedge recovery for an ESCALATED pair (finding 1)."""
     _check_admin(x_aat_token)
     settings.require_paper()
+    _require_persistence("pair recovery")  # Phase 4Q: fail closed before any mutation
     pair = oms.pairs.get(pair_id)
     if pair is None:
         raise HTTPException(status_code=404, detail="Pair not found")
