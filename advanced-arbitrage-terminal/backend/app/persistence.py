@@ -11,11 +11,12 @@ requires the driver.
 from __future__ import annotations
 
 import logging
+from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import BigInteger, Float, Integer, String, Text, create_engine, select
+from sqlalchemy import BigInteger, Float, Integer, String, Text, create_engine, func, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
@@ -90,6 +91,34 @@ class FundingSettlementRow(Base):
     created_at: Mapped[datetime] = mapped_column(default=lambda: datetime.now(timezone.utc))
 
 
+class PairRow(Base):
+    """Durable OMS pair linkage (Phase 4L).
+
+    One row per executed pair. Fill/position references are by id so the
+    restored PairOrder links to the very same PaperFill/PaperPosition
+    objects rebuilt during hydration — recovery after a restart therefore
+    hedges only the recorded residual and can never re-execute legs
+    (the restored client_order_id map short-circuits execute_pair).
+    """
+    __tablename__ = "aat_paper_pairs"
+    pair_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    account_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    client_order_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False)
+    scenario: Mapped[str] = mapped_column(String(64), nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False, default="PENDING")
+    leg1_order_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    leg2_order_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    hedge_order_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    position_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    unmatched_qty: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    residual_unhedged_qty: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    hedge_market: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    hedge_side: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    hedge_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    notes: Mapped[Any] = mapped_column(_JSON, nullable=False, default=list)
+
+
 class AuditRow(Base):
     __tablename__ = "aat_audit_log"
     # Integer (rowid) autoincrements on SQLite and maps to SERIAL-ish on PG.
@@ -148,6 +177,29 @@ class AatRepository:
                 return None
             return {c.name: getattr(row, c.name) for c in AccountRow.__table__.columns}
 
+    def ensure_account(self, account_id: str, initial_balance_usd: float = 100_000.0) -> dict:
+        """Return the account row, creating the initial row exactly once.
+
+        Idempotent and race-safe: the primary key plus an IntegrityError
+        catch guarantee concurrent first startups converge on one row, and
+        an existing row is NEVER overwritten (balance/positions preserved).
+        """
+        with Session(self.engine) as session:
+            row = session.get(AccountRow, account_id)
+            if row is None:
+                session.add(AccountRow(account_id=account_id,
+                                       balance_usd=initial_balance_usd))
+                try:
+                    session.commit()
+                except IntegrityError:
+                    session.rollback()  # another startup won the insert
+                row = session.get(AccountRow, account_id)
+            return {c.name: getattr(row, c.name) for c in AccountRow.__table__.columns}
+
+    def count_accounts(self) -> int:
+        with Session(self.engine) as session:
+            return int(session.scalar(select(func.count()).select_from(AccountRow)) or 0)
+
     # --- positions / fills -----------------------------------------------------
     def save_position(self, account_id: str, position) -> None:
         d = asdict(position)
@@ -189,6 +241,36 @@ class AatRepository:
             return [{c.name: getattr(r, c.name) for c in FillRow.__table__.columns}
                     for r in rows]
 
+    # --- OMS pairs (durable linkage; Phase 4L) ----------------------------------
+    def save_pair(self, account_id: str, pair) -> None:
+        data = dict(
+            pair_id=pair.pair_id, account_id=account_id,
+            client_order_id=pair.client_order_id, symbol=pair.symbol,
+            scenario=pair.scenario, state=pair.state,
+            leg1_order_id=pair.leg1.order_id if pair.leg1 else None,
+            leg2_order_id=pair.leg2.order_id if pair.leg2 else None,
+            hedge_order_id=pair.hedge_fill.order_id if pair.hedge_fill else None,
+            position_id=pair.position.position_id if pair.position else None,
+            unmatched_qty=float(pair.unmatched_qty),
+            residual_unhedged_qty=float(pair.residual_unhedged_qty),
+            hedge_market=pair.hedge_market, hedge_side=pair.hedge_side,
+            hedge_attempts=int(pair.hedge_attempts), notes=list(pair.notes))
+        with Session(self.engine) as session:
+            row = session.get(PairRow, data["pair_id"])
+            if row is None:
+                session.add(PairRow(**data))
+            else:
+                for k, v in data.items():
+                    setattr(row, k, v)
+            session.commit()
+
+    def load_pairs(self, account_id: str) -> list[dict]:
+        with Session(self.engine) as session:
+            rows = session.scalars(
+                select(PairRow).where(PairRow.account_id == account_id)).all()
+            return [{c.name: getattr(r, c.name) for c in PairRow.__table__.columns}
+                    for r in rows]
+
     # --- funding settlements (durable idempotency) -----------------------------
     def funding_settlement_exists(self, position_id: str, settlement_id: str) -> bool:
         with Session(self.engine) as session:
@@ -211,6 +293,14 @@ class AatRepository:
                 session.rollback()
                 return False
 
+    def load_funding_settlements(self, account_id: str) -> list[dict]:
+        with Session(self.engine) as session:
+            rows = session.scalars(
+                select(FundingSettlementRow).where(
+                    FundingSettlementRow.account_id == account_id)).all()
+            return [{c.name: getattr(r, c.name) for c in FundingSettlementRow.__table__.columns}
+                    for r in rows]
+
     def load_funding_settlement_keys(self, account_id: str) -> set[str]:
         """All persisted keys as "{position_id}:{settlement_id}" (startup resync)."""
         with Session(self.engine) as session:
@@ -226,6 +316,98 @@ class AatRepository:
 
     def dispose(self) -> None:
         self.engine.dispose()
+
+
+def hydrate_account(account, repo: AatRepository | None, account_id: str | None = None) -> bool:
+    """Load durable paper-account state into `account` (Phase 4J).
+
+    Creates the initial account row on first startup (exactly once, via
+    `ensure_account`), otherwise restores balance / realized PnL / fees /
+    funding plus positions, fills (including the `_orders` idempotency map,
+    so a retried client order after restart cannot double-charge) and the
+    durable funding-settlement keys. Returns False — leaving the in-memory
+    account untouched — when no connected repository is available, so a
+    database outage degrades to the legacy in-memory behaviour instead of
+    crashing startup.
+    """
+    if repo is None or not repo.connected:
+        return False
+    from .paper import PaperFill, PaperPosition
+
+    account_id = account_id or account.account_id
+    row = repo.ensure_account(account_id, account.balance_usd)
+    account.account_id = account_id
+    account.balance_usd = float(row["balance_usd"])
+    account.realized_pnl_usd = float(row["realized_pnl_usd"])
+    account.funding_received_usd = float(row["funding_received_usd"])
+    account.fees_paid_usd = float(row["fees_paid_usd"])
+    account.positions = [
+        PaperPosition(
+            position_id=r["position_id"], symbol=r["symbol"], scenario=r["scenario"],
+            qty=float(r["qty"]), spot_side=r["spot_side"], perp_side=r["perp_side"],
+            spot_entry_price=float(r["spot_entry_price"]),
+            perp_entry_price=float(r["perp_entry_price"]),
+            entry_fees_usd=float(r["entry_fees_usd"]),
+            opened_at_ms=int(r["opened_at_ms"]),
+            funding_received_usd=float(r["funding_received_usd"]),
+            status=r["status"])
+        for r in repo.load_positions(account_id)
+    ]
+    fills = [
+        PaperFill(
+            order_id=r["order_id"], symbol=r["symbol"], market=r["market"],
+            side=r["side"], qty_filled=float(r["qty_filled"]),
+            qty_requested=float(r["qty_requested"]), avg_price=float(r["avg_price"]),
+            fee_usd=float(r["fee_usd"]), status=r["status"])
+        for r in repo.load_fills(account_id)
+    ]
+    account.fills = fills
+    account._orders = {f.order_id: f for f in fills}
+    account._funding_settlements.update(repo.load_funding_settlement_keys(account_id))
+    # Funding reconciliation (Phase 4L, hardened in 4N P1-A): the
+    # settlement ledger is written BEFORE the in-memory balance is credited
+    # (endpoint record-first ordering), so the ledger is the durable truth.
+    # Two independent, credit-only corrections, each applied exactly once:
+    #   1. Per position: raise funding_received to max(existing, ledger sum
+    #      for that position) — repairs a lost position write WITHOUT any
+    #      balance effect of its own.
+    #   2. Per account: delta = ledger_total - account.funding_received
+    #      (both as persisted); if positive, credit balance + funding by
+    #      delta — repairs a lost account write (including the window
+    #      where the position was persisted but the account was not).
+    # Idempotent across repeated hydration: scalars/positions are reloaded
+    # from the DB at the top of every hydration and corrections are
+    # persisted, so the delta is zero on every later startup. Negative
+    # deltas (funding ahead of the ledger) are legitimate legacy state
+    # (funding applied before the ledger existed) and are never debited.
+    ledger_sums: dict[str, float] = defaultdict(float)
+    ledger_total = 0.0
+    for r in repo.load_funding_settlements(account_id):
+        ledger_sums[r["position_id"]] += float(r["amount_usd"])
+        ledger_total += float(r["amount_usd"])
+    reconciled = False
+    for pos in account.positions:
+        raised = max(pos.funding_received_usd, ledger_sums.get(pos.position_id, 0.0))
+        if raised > pos.funding_received_usd + 1e-9:
+            pos.funding_received_usd = raised
+            reconciled = True
+            try:
+                repo.save_position(account_id, pos)
+            except Exception as exc:
+                log.warning("AAT funding reconciliation position persist failed (%s)",
+                            type(exc).__name__)
+    account_delta = ledger_total - account.funding_received_usd
+    if account_delta > 1e-9:
+        account.funding_received_usd += account_delta
+        account.balance_usd += account_delta
+        reconciled = True
+    if reconciled:
+        try:
+            repo.upsert_account(account)
+        except Exception as exc:
+            log.warning("AAT funding reconciliation account persist failed (%s)",
+                        type(exc).__name__)
+    return True
 
 
 def build_repository(database_url: str) -> AatRepository | None:

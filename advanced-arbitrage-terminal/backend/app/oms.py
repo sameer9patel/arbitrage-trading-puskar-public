@@ -20,6 +20,7 @@ Safety rules (PR #2 review, findings 1 & 3):
 """
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 
 from .calculations import CostAssumptions, OrderBook
@@ -47,6 +48,11 @@ class PairOrder:
     hedge_market: str | None = None     # market of the over-filled leg
     hedge_side: str | None = None       # opposite side to execute for the hedge
     hedge_attempts: int = 0
+    # Phase 4N (P1-B): True only for the call that genuinely created this
+    # pair. Idempotent replays (same client_order_id, in-process or after
+    # restart) flip it to False, so callers apply create-only side effects
+    # (e.g. risk-counter increments) exactly once per pair.
+    created: bool = True
 
 
 class OMS:
@@ -54,6 +60,16 @@ class OMS:
         self.account = account
         self.pairs: dict[str, PairOrder] = {}
         self._by_client_id: dict[str, PairOrder] = {}
+        # Phase 4N.1: serializes pair creation/hedging. The client_order_id
+        # check-then-register sequence in execute_pair is not atomic without
+        # it — concurrent duplicates could each create a PairOrder/position
+        # and each fire create-only side effects (risk counters).
+        self._lock = threading.RLock()
+
+    @property
+    def lock(self) -> threading.RLock:
+        """Reentrant lock guarding pair execution + caller side effects."""
+        return self._lock
 
     # --- helpers -------------------------------------------------------------
     def _open_position(self, pair: PairOrder, m1: str, s1: str, s2: str,
@@ -119,8 +135,20 @@ class OMS:
                      qty: float, spot_book: OrderBook, perp_book: OrderBook,
                      costs: CostAssumptions | None = None,
                      now_ms: int = 0, allow_short_spot: bool = False) -> PairOrder:
+        with self._lock:
+            return self._execute_pair_impl(
+                client_order_id=client_order_id, symbol=symbol, scenario=scenario,
+                qty=qty, spot_book=spot_book, perp_book=perp_book,
+                costs=costs, now_ms=now_ms, allow_short_spot=allow_short_spot)
+
+    def _execute_pair_impl(self, *, client_order_id: str, symbol: str, scenario: str,
+                     qty: float, spot_book: OrderBook, perp_book: OrderBook,
+                     costs: CostAssumptions | None = None,
+                     now_ms: int = 0, allow_short_spot: bool = False) -> PairOrder:
         if client_order_id in self._by_client_id:  # idempotency / duplicate protection
-            return self._by_client_id[client_order_id]
+            existing = self._by_client_id[client_order_id]
+            existing.created = False  # replay: no create-only side effects may re-fire
+            return existing
         if scenario not in ALLOWED_SCENARIOS:
             raise ValueError(f"Unknown scenario {scenario!r}; allowed: {sorted(ALLOWED_SCENARIOS)}")
         if scenario == "B_SHORT_SPOT_LONG_PERP" and not allow_short_spot:
@@ -182,6 +210,13 @@ class OMS:
         return self._settle_state(pair, residual)
 
     def recover_unmatched(self, pair_id: str, *, spot_book: OrderBook,
+                          perp_book: OrderBook,
+                          costs: CostAssumptions | None = None) -> PairOrder:
+        with self._lock:
+            return self._recover_unmatched_impl(
+                pair_id, spot_book=spot_book, perp_book=perp_book, costs=costs)
+
+    def _recover_unmatched_impl(self, pair_id: str, *, spot_book: OrderBook,
                           perp_book: OrderBook,
                           costs: CostAssumptions | None = None) -> PairOrder:
         """Controlled recovery: re-attempt hedge for the recorded residual only.

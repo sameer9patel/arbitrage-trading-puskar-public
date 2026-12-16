@@ -27,6 +27,11 @@ class Settings:
         default_factory=lambda: os.getenv("AAT_DATABASE_URL", "sqlite:///./aat_local.db")
     )
     redis_url: str = field(default_factory=lambda: os.getenv("AAT_REDIS_URL", ""))
+    # Stable identity of the singleton paper account (Phase 4J). A fixed id
+    # (overridable per deployment) is what lets startup hydration find the
+    # persisted row instead of minting a fresh account on every restart.
+    paper_account_id: str = field(
+        default_factory=lambda: os.getenv("AAT_PAPER_ACCOUNT_ID", "paper-main"))
     # Scanner freshness gate (LOW hardening): books older than this are
     # rejected in opportunity evaluation (missing/far-future timestamps
     # also rejected). <= 0 disables the gate. Default 30s suits REST
