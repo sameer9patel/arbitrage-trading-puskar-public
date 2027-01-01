@@ -4,7 +4,10 @@ import hmac
 import hashlib
 import urllib.request
 import urllib.error
+from datetime import datetime, timezone
 from typing import Dict, List, Optional, Any
+
+from .security import is_paper_only
 
 class DeltaClient:
     """
@@ -17,15 +20,18 @@ class DeltaClient:
         "https://api.delta.exchange/v2"
     ]
 
-    def __init__(self, api_key: Optional[str] = None, api_secret: Optional[str] = None):
+    def __init__(self, api_key: Optional[str] = None, api_secret: Optional[str] = None, paper_only: bool = True):
         self.api_key = api_key
         self.api_secret = api_secret
+        self.paper_only = paper_only
         self.cache_time = 0
         self.cached_tickers: List[Dict[str, Any]] = []
         self.cache_duration_sec = 4.0
         self.fee_cache_time = 0
         self.cached_fee_map: Dict[str, Dict[str, Any]] = {}
         self.fee_cache_duration_sec = 60.0
+        self.health_cache_time = 0.0
+        self.cached_health: Optional[Dict[str, Any]] = None
 
     def _generate_signature(self, method: str, path: str, query: str = "", body: str = "", timestamp: str = "") -> str:
         if not self.api_secret:
@@ -196,8 +202,46 @@ class DeltaClient:
         except Exception as e:
             return {"authenticated": False, "error": str(e)}
 
+    def check_health(self, force_refresh: bool = False, max_age_sec: float = 15.0) -> Dict[str, Any]:
+        """Probe Delta Exchange public API health and measure real latency."""
+        now = time.monotonic()
+        if not force_refresh and self.cached_health is not None and (now - self.health_cache_time < max_age_sec):
+            return dict(self.cached_health)
+
+        auth_configured = bool(self.api_key and self.api_secret)
+        started = time.perf_counter()
+        checked_at = datetime.now(timezone.utc).isoformat()
+        try:
+            data = self._request("tickers")
+            latency_ms = int(round((time.perf_counter() - started) * 1000))
+            ok = isinstance(data, dict) and bool(data.get("success", True)) or isinstance(data, list)
+            result = {
+                "connected": ok,
+                "feed_status": "CONNECTED" if ok else "DISCONNECTED",
+                "broker_status": ("CONNECTED" if auth_configured else "PUBLIC_ONLY") if ok else "DISCONNECTED",
+                "auth_configured": auth_configured,
+                "latency_ms": latency_ms if ok else None,
+                "error": None if ok else "Unexpected response from Delta Exchange API",
+                "checked_at": checked_at,
+            }
+        except Exception as e:
+            result = {
+                "connected": False,
+                "feed_status": "DISCONNECTED",
+                "broker_status": "DISCONNECTED",
+                "auth_configured": auth_configured,
+                "latency_ms": None,
+                "error": str(e),
+                "checked_at": checked_at,
+            }
+        self.cached_health = result
+        self.health_cache_time = now
+        return dict(result)
+
     def place_order(self, product_id: int, size: int, side: str, order_type: str = "limit_order", limit_price: Optional[float] = None) -> Dict[str, Any]:
-        """Place order on Delta Exchange India (Live)."""
+        """Place order on Delta Exchange India (blocked when paper_only is enabled)."""
+        if self.paper_only or is_paper_only():
+            raise PermissionError("Server-side PAPER-only lock: live Delta Exchange order placement is disabled.")
         if not (self.api_key and self.api_secret):
             return {"success": False, "message": "Delta API credentials missing. Paper trading only."}
         payload = {

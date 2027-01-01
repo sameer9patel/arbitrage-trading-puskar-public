@@ -1,9 +1,14 @@
+import logging
 import os
 import json
 import time
 import threading
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Any, Optional
+
+from .security import atomic_write_json
+
+logger = logging.getLogger(__name__)
 
 IST = timezone(timedelta(hours=5, minutes=30))
 DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data")
@@ -19,20 +24,22 @@ class TradingModeManager:
     
     CRITICAL SAFETY INVARIANT:
     Default mode is ALWAYS 'PAPER'. It is NEVER automatically enabled on startup,
-    restart, refresh, or reload.
+    restart, refresh, or reload. With allow_live_trading=False (Phase 2 default),
+    the manager is hard-locked to PAPER-only mode.
     """
-    def __init__(self, delta_client, coindcx_client, scanner, portfolio, risk_manager):
+    def __init__(self, delta_client, coindcx_client, scanner, portfolio, risk_manager, allow_live_trading: bool = False):
         self.delta_client = delta_client
         self.coindcx_client = coindcx_client
         self.scanner = scanner
         self.portfolio = portfolio
         self.risk_manager = risk_manager
+        self.paper_only = not bool(allow_live_trading)
 
         self._lock = threading.RLock()
         # ALWAYS DEFAULT TO PAPER UPON STARTUP / RESTART / RELOAD
         self._current_mode = "PAPER"
         self._switched_at = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
-        self._switch_reason = "Application initialization default"
+        self._switch_reason = "Application initialization default (PAPER-only lock)" if self.paper_only else "Application initialization default"
         
         os.makedirs(DATA_DIR, exist_ok=True)
         self._audit_logs: List[Dict[str, Any]] = self._load_audit_logs()
@@ -45,7 +52,10 @@ class TradingModeManager:
             user_id="system_init",
             confirmation_status="DEFAULT_SAFETY_ENFORCED",
             safety_checks_passed=True,
-            details={"message": "System booted with PAPER mode strictly enforced by default."}
+            details={
+                "message": "System booted with PAPER mode strictly enforced by default.",
+                "paper_only_lock": self.paper_only,
+            }
         )
 
     def _load_audit_logs(self) -> List[Dict[str, Any]]:
@@ -53,16 +63,15 @@ class TradingModeManager:
             try:
                 with open(AUDIT_LOG_FILE, "r", encoding="utf-8") as f:
                     return json.load(f)[-200:]
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning("Failed to load trading mode audit logs: %s", e)
         return []
 
     def _save_audit_logs(self):
         try:
-            with open(AUDIT_LOG_FILE, "w", encoding="utf-8") as f:
-                json.dump(self._audit_logs, f, indent=2)
-        except Exception:
-            pass
+            atomic_write_json(AUDIT_LOG_FILE, self._audit_logs, indent=2)
+        except Exception as e:
+            logger.warning("Failed to save trading mode audit logs: %s", e)
 
     def _log_audit(
         self,
@@ -104,14 +113,20 @@ class TradingModeManager:
 
     def get_current_mode(self) -> str:
         with self._lock:
+            if self.paper_only:
+                return "PAPER"
             return self._current_mode
 
     def is_live(self) -> bool:
         with self._lock:
+            if self.paper_only:
+                return False
             return self._current_mode == "LIVE"
 
     def is_paper(self) -> bool:
         with self._lock:
+            if self.paper_only:
+                return True
             return self._current_mode == "PAPER"
 
     def run_safety_checks(self) -> Dict[str, Any]:
@@ -241,11 +256,30 @@ class TradingModeManager:
 
     def switch_to_live(self, confirmation_phrase: str, user_id: str = "web_user") -> Dict[str, Any]:
         """
-        Switches system to LIVE trading mode ONLY after:
+        Switches system to LIVE trading mode ONLY if paper_only lock is disabled AND:
         1. Confirmation phrase matches exactly: 'ENABLE LIVE TRADING'
         2. All 10 pre-live safety checks pass
         """
         with self._lock:
+            # 0. Hard PAPER-only lock cannot be bypassed via API or phrase
+            if self.paper_only:
+                reason = "System is hard-locked to PAPER-only mode. LIVE trading cannot be enabled via API."
+                self._log_audit(
+                    event="MODE_SWITCH_BLOCKED",
+                    previous_mode="PAPER",
+                    new_mode="PAPER",
+                    user_id=user_id,
+                    confirmation_status="BLOCKED_PAPER_ONLY_LOCK",
+                    safety_checks_passed=False,
+                    rejection_reason=reason,
+                )
+                return {
+                    "success": False,
+                    "error_code": "PAPER_ONLY_LOCK",
+                    "message": reason,
+                    "current_mode": "PAPER",
+                }
+
             # 1. Validate explicit confirmation phrase
             if confirmation_phrase.strip() != CONFIRMATION_PHRASE:
                 reason = f"Confirmation phrase mismatch. Expected '{CONFIRMATION_PHRASE}', received '{confirmation_phrase}'."
@@ -395,11 +429,12 @@ class TradingModeManager:
                 "current_mode": mode,
                 "is_live": is_live,
                 "is_paper": not is_live,
+                "paper_only_lock": self.paper_only,
                 "status_text": "LIVE TRADING — REAL MONEY" if is_live else "PAPER TRADING — SIMULATION ONLY",
                 "status_label": "LIVE TRADING — REAL MONEY" if is_live else "PAPER TRADING — SIMULATION ONLY",
                 "switched_at": self._switched_at,
-                "live_eligible": safety["eligible"],
-                "can_switch_to_live": safety["eligible"],
+                "live_eligible": False if self.paper_only else safety["eligible"],
+                "can_switch_to_live": False if self.paper_only else safety["eligible"],
                 "safety_checks": safety.get("checks", []),
                 "safety_checks_summary": safety,
                 "failed_checks": failed_list,

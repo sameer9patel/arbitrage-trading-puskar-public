@@ -1,3 +1,4 @@
+import logging
 import os
 import json
 import csv
@@ -5,6 +6,10 @@ import io
 import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Any, Optional
+
+from .security import atomic_write_json, sanitize_csv_cell
+
+logger = logging.getLogger(__name__)
 
 IST = timezone(timedelta(hours=5, minutes=30))
 DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data")
@@ -29,32 +34,30 @@ class LedgerManager:
             try:
                 with open(self.ledger_file, "r", encoding="utf-8") as f:
                     return json.load(f)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning("Failed to load trade ledger: %s", e)
         return []
 
     def _save_ledger(self):
         try:
-            with open(self.ledger_file, "w", encoding="utf-8") as f:
-                json.dump(self.ledger, f, indent=2)
-        except Exception:
-            pass
+            atomic_write_json(self.ledger_file, self.ledger, indent=2)
+        except Exception as e:
+            logger.warning("Failed to save trade ledger: %s", e)
 
     def _load_journal(self) -> Dict[str, Any]:
         if os.path.exists(self.journal_file):
             try:
                 with open(self.journal_file, "r", encoding="utf-8") as f:
                     return json.load(f)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning("Failed to load daily journal: %s", e)
         return {}
 
     def _save_journal(self):
         try:
-            with open(self.journal_file, "w", encoding="utf-8") as f:
-                json.dump(self.journal, f, indent=2)
-        except Exception:
-            pass
+            atomic_write_json(self.journal_file, self.journal, indent=2)
+        except Exception as e:
+            logger.warning("Failed to save daily journal: %s", e)
 
     @staticmethod
     def get_ist_now_str() -> str:
@@ -526,7 +529,7 @@ class LedgerManager:
         for e in self.ledger:
             leg_d = e.get("leg_delta", {})
             leg_c = e.get("leg_cdcx", {})
-            writer.writerow({
+            row = {
                 "Event ID": e.get("event_id", ""),
                 "Event Type": e.get("event_type", ""),
                 "Timestamp IST": e.get("timestamp_ist", ""),
@@ -550,6 +553,7 @@ class LedgerManager:
                 "Return %": e.get("return_pct", ""),
                 "Status": e.get("status", ""),
                 "Notes": e.get("notes", "")
-            })
+            }
+            writer.writerow({k: sanitize_csv_cell(v) for k, v in row.items()})
 
         return output.getvalue()

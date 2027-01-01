@@ -1,9 +1,15 @@
+import logging
 import os
 import json
+import threading
 import time
 import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Any, Optional
+
+from .security import atomic_write_json
+
+logger = logging.getLogger(__name__)
 
 IST = timezone(timedelta(hours=5, minutes=30))
 DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data")
@@ -16,9 +22,11 @@ class PortfolioManager:
     """
     USD_INR_RATE = 86.5  # Standard conversion reference
 
-    def __init__(self, initial_balance_inr: float = 200000.0, ledger_manager = None, portfolio_file: Optional[str] = None):
+    def __init__(self, initial_balance_inr: float = 200000.0, ledger_manager = None, portfolio_file: Optional[str] = None, risk_manager = None):
         self.initial_balance = initial_balance_inr
         self.portfolio_file = portfolio_file or PORTFOLIO_FILE
+        self.risk_manager = risk_manager
+        self._lock = threading.RLock()
         os.makedirs(os.path.dirname(self.portfolio_file), exist_ok=True)
         self.data: Dict[str, Any] = self._load()
         if ledger_manager is None:
@@ -30,13 +38,16 @@ class PortfolioManager:
         else:
             self.ledger_manager = ledger_manager
 
+    def set_risk_manager(self, risk_manager):
+        self.risk_manager = risk_manager
+
     def _load(self) -> Dict[str, Any]:
         if os.path.exists(self.portfolio_file):
             try:
                 with open(self.portfolio_file, "r", encoding="utf-8") as f:
                     return json.load(f)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning("Failed to load portfolio state: %s", e)
         return {
             "balance_inr": self.initial_balance,
             "locked_margin_inr": 0.0,
@@ -47,11 +58,11 @@ class PortfolioManager:
         }
 
     def _save(self):
-        try:
-            with open(self.portfolio_file, "w", encoding="utf-8") as f:
-                json.dump(self.data, f, indent=2)
-        except Exception:
-            pass
+        with self._lock:
+            try:
+                atomic_write_json(self.portfolio_file, self.data, indent=2)
+            except Exception as e:
+                logger.warning("Failed to save portfolio state: %s", e)
 
     def get_summary(self, mode: Optional[str] = None) -> Dict[str, Any]:
         target_mode = mode.upper() if mode else None
@@ -290,6 +301,12 @@ class PortfolioManager:
                 self.data["history"].append(p)
                 self.data["positions"].remove(p)
                 self._save()
+
+                if self.risk_manager:
+                    try:
+                        self.risk_manager.record_pnl(net_realized_pnl)
+                    except Exception as e:
+                        logger.warning("Error recording PnL to risk manager: %s", e)
 
                 if self.ledger_manager:
                     try:

@@ -111,32 +111,72 @@ class TestTradingModeAndSafety(unittest.TestCase):
         pos = res["position"]
         self.assertEqual(pos["mode"], "PAPER")
 
+    def test_switch_to_live_blocked_by_default_paper_only_lock(self):
+        """Phase 2: Default TradingModeManager is hard-locked to PAPER-only mode."""
+        self.mock_delta.api_key = "delta_live_key_12345"
+        self.mock_delta.api_secret = "delta_live_secret_12345"
+        self.mock_coindcx.api_key = "cdcx_live_key_12345"
+        self.mock_coindcx.api_secret = "cdcx_live_secret_12345"
+        self.mock_delta.get_all_tickers.return_value = [{"symbol": "BTCUSD"}] * 20
+        self.mock_scanner.scan_opportunities.return_value = [{"asset": "BTC"}]
+
+        res = self.mode_manager.switch_to_live(CONFIRMATION_PHRASE)
+        self.assertFalse(res["success"])
+        self.assertEqual(res["error_code"], "PAPER_ONLY_LOCK")
+        self.assertEqual(self.mode_manager.get_current_mode(), "PAPER")
+        self.assertTrue(self.mode_manager.is_paper())
+        self.assertFalse(self.mode_manager.is_live())
+
     def test_switch_to_live_requires_exact_confirmation_phrase(self):
-        """Rejects switch to live if confirmation phrase does not match exactly."""
-        res_bad = self.mode_manager.switch_to_live("yes please")
+        """When unlocked explicitly in unit test, rejects switch if confirmation phrase mismatches."""
+        unlocked = TradingModeManager(
+            delta_client=self.mock_delta,
+            coindcx_client=self.mock_coindcx,
+            scanner=self.mock_scanner,
+            portfolio=self.portfolio,
+            risk_manager=self.risk_manager,
+            allow_live_trading=True,
+        )
+        res_bad = unlocked.switch_to_live("yes please")
         self.assertFalse(res_bad["success"])
         self.assertEqual(res_bad["error_code"], "INVALID_CONFIRMATION_PHRASE")
-        self.assertEqual(self.mode_manager.get_current_mode(), "PAPER")
+        self.assertEqual(unlocked.get_current_mode(), "PAPER")
 
-        res_empty = self.mode_manager.switch_to_live("")
+        res_empty = unlocked.switch_to_live("")
         self.assertFalse(res_empty["success"])
-        self.assertEqual(self.mode_manager.get_current_mode(), "PAPER")
+        self.assertEqual(unlocked.get_current_mode(), "PAPER")
 
     def test_switch_to_live_blocked_when_credentials_missing(self):
         """Safety checks must fail and block LIVE mode if API credentials are not set."""
+        unlocked = TradingModeManager(
+            delta_client=self.mock_delta,
+            coindcx_client=self.mock_coindcx,
+            scanner=self.mock_scanner,
+            portfolio=self.portfolio,
+            risk_manager=self.risk_manager,
+            allow_live_trading=True,
+        )
         self.mock_delta.api_key = None
         self.mock_delta.api_secret = None
         self.mock_coindcx.api_key = None
         self.mock_coindcx.api_secret = None
 
-        res = self.mode_manager.switch_to_live(CONFIRMATION_PHRASE)
+        res = unlocked.switch_to_live(CONFIRMATION_PHRASE)
         self.assertFalse(res["success"])
         self.assertEqual(res["error_code"], "SAFETY_CHECKS_FAILED")
         self.assertIn("Delta Exchange India API Keys", str(res["failure_reasons"]))
-        self.assertEqual(self.mode_manager.get_current_mode(), "PAPER")
+        self.assertEqual(unlocked.get_current_mode(), "PAPER")
 
     def test_switch_to_live_successful_when_all_checks_pass(self):
-        """Enables LIVE mode only when exact phrase is provided AND all safety checks pass."""
+        """With allow_live_trading=True, enables LIVE mode only when phrase and all safety checks pass."""
+        unlocked = TradingModeManager(
+            delta_client=self.mock_delta,
+            coindcx_client=self.mock_coindcx,
+            scanner=self.mock_scanner,
+            portfolio=self.portfolio,
+            risk_manager=self.risk_manager,
+            allow_live_trading=True,
+        )
         self.mock_delta.api_key = "delta_live_key_12345"
         self.mock_delta.api_secret = "delta_live_secret_12345"
         self.mock_coindcx.api_key = "cdcx_live_key_12345"
@@ -144,36 +184,51 @@ class TestTradingModeAndSafety(unittest.TestCase):
         self.mock_delta.get_all_tickers.return_value = [{"symbol": "BTCUSD"}] * 20
         self.mock_scanner.scan_opportunities.return_value = [{"asset": "BTC"}]
 
-        res = self.mode_manager.switch_to_live(CONFIRMATION_PHRASE)
+        res = unlocked.switch_to_live(CONFIRMATION_PHRASE)
         self.assertTrue(res["success"])
         self.assertEqual(res["current_mode"], "LIVE")
-        self.assertTrue(self.mode_manager.is_live())
+        self.assertTrue(unlocked.is_live())
         self.assertIn("WARNING: LIVE MODE ENABLES REAL TRADING", res["warning"])
 
     def test_switch_to_paper_halts_live_orders(self):
         """Switching from LIVE to PAPER immediately halts live orders without closing existing ones."""
-        # Setup live mode
+        unlocked = TradingModeManager(
+            delta_client=self.mock_delta,
+            coindcx_client=self.mock_coindcx,
+            scanner=self.mock_scanner,
+            portfolio=self.portfolio,
+            risk_manager=self.risk_manager,
+            allow_live_trading=True,
+        )
         self.mock_delta.api_key = "delta_live_key_12345"
         self.mock_delta.api_secret = "delta_live_secret_12345"
         self.mock_coindcx.api_key = "cdcx_live_key_12345"
         self.mock_coindcx.api_secret = "cdcx_live_secret_12345"
         self.mock_delta.get_all_tickers.return_value = [{"symbol": "BTCUSD"}] * 20
         self.mock_scanner.scan_opportunities.return_value = [{"asset": "BTC"}]
-        
-        self.mode_manager.switch_to_live(CONFIRMATION_PHRASE)
-        self.assertTrue(self.mode_manager.is_live())
+
+        unlocked.switch_to_live(CONFIRMATION_PHRASE)
+        self.assertTrue(unlocked.is_live())
 
         # Switch back to PAPER
-        res = self.mode_manager.switch_to_paper(reason="User clicked toggle back to Paper")
+        res = unlocked.switch_to_paper(reason="User clicked toggle back to Paper")
         self.assertTrue(res["success"])
         self.assertEqual(res["current_mode"], "PAPER")
-        self.assertTrue(self.mode_manager.is_paper())
-        self.assertFalse(self.mode_manager.is_live())
+        self.assertTrue(unlocked.is_paper())
+        self.assertFalse(unlocked.is_live())
 
     def test_circuit_breaker_blocks_live_trading(self):
         """If daily loss circuit breaker is triggered, LIVE mode switch is strictly blocked."""
+        unlocked = TradingModeManager(
+            delta_client=self.mock_delta,
+            coindcx_client=self.mock_coindcx,
+            scanner=self.mock_scanner,
+            portfolio=self.portfolio,
+            risk_manager=self.risk_manager,
+            allow_live_trading=True,
+        )
         self.risk_manager.trigger_circuit_breaker("Exceeded daily loss limit of 10,000 INR")
-        
+
         self.mock_delta.api_key = "delta_live_key_12345"
         self.mock_delta.api_secret = "delta_live_secret_12345"
         self.mock_coindcx.api_key = "cdcx_live_key_12345"
@@ -181,16 +236,16 @@ class TestTradingModeAndSafety(unittest.TestCase):
         self.mock_delta.get_all_tickers.return_value = [{"symbol": "BTCUSD"}] * 20
         self.mock_scanner.scan_opportunities.return_value = [{"asset": "BTC"}]
 
-        res = self.mode_manager.switch_to_live(CONFIRMATION_PHRASE)
+        res = unlocked.switch_to_live(CONFIRMATION_PHRASE)
         self.assertFalse(res["success"])
         self.assertEqual(res["error_code"], "SAFETY_CHECKS_FAILED")
         self.assertIn("Daily Loss Circuit Breaker", str(res["failure_reasons"]))
-        self.assertEqual(self.mode_manager.get_current_mode(), "PAPER")
+        self.assertEqual(unlocked.get_current_mode(), "PAPER")
 
     def test_risk_limits_enforced_in_order_execution(self):
         """Excessive leverage or capital is rejected by execution engine."""
         opp = {"asset": "BTC", "delta_price": 95000.0, "cdcx_price": 95050.0}
-        
+
         # Test leverage > 2x rejected
         res = self.executor.execute_arbitrage("BTC", capital_inr=10000.0, leverage=3, opportunity=opp)
         self.assertFalse(res["success"])
@@ -220,8 +275,8 @@ class TestTradingModeAndSafety(unittest.TestCase):
         self.mode_manager.switch_to_live("INVALID_PHRASE")
         self.assertEqual(len(self.mode_manager._audit_logs), initial_count + 1)
         last_log = self.mode_manager._audit_logs[-1]
-        self.assertEqual(last_log["event"], "MODE_SWITCH_REJECTED")
-        self.assertEqual(last_log["confirmation_status"], "REJECTED_BAD_PHRASE")
+        self.assertEqual(last_log["event"], "MODE_SWITCH_BLOCKED")
+        self.assertEqual(last_log["confirmation_status"], "BLOCKED_PAPER_ONLY_LOCK")
 
 if __name__ == "__main__":
     unittest.main()

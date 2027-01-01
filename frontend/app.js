@@ -8,8 +8,237 @@ let activeCategory = 'all';
 let currentTradingMode = "PAPER";
 let tradingModeData = null;
 
+// ==========================================
+// SESSION API AUTHENTICATION (NO HARDCODED TOKENS)
+// ==========================================
+const API_TOKEN_STORAGE_KEY = "pushkar_api_token";
+let lastAuthErrorState = null; // null | "401" | "503"
+let hasPromptedAuthThisSession = false;
+
+function getApiToken() {
+  try {
+    return (sessionStorage.getItem(API_TOKEN_STORAGE_KEY) || "").trim();
+  } catch (e) {
+    return "";
+  }
+}
+
+function setApiToken(token) {
+  try {
+    const clean = (token || "").trim();
+    if (clean) {
+      sessionStorage.setItem(API_TOKEN_STORAGE_KEY, clean);
+    } else {
+      sessionStorage.removeItem(API_TOKEN_STORAGE_KEY);
+    }
+  } catch (e) {
+    console.warn("sessionStorage unavailable for API token.");
+  }
+  updateAuthHeaderIndicator();
+}
+
+function clearApiToken() {
+  setApiToken("");
+}
+
+function formatApiError(payload, status) {
+  if (!payload) return `Request failed (HTTP ${status}).`;
+  const detail = payload.detail;
+  if (typeof detail === "string") return detail;
+  if (detail && typeof detail === "object") {
+    return detail.message || detail.error_code || JSON.stringify(detail);
+  }
+  if (typeof payload.message === "string") return payload.message;
+  return `Request failed (HTTP ${status}).`;
+}
+
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function updateAuthHeaderIndicator() {
+  const btn = document.getElementById("headerAuthBtn");
+  const icon = document.getElementById("headerAuthIcon");
+  const text = document.getElementById("headerAuthText");
+  if (!btn || !icon || !text) return;
+
+  const hasToken = Boolean(getApiToken());
+  if (lastAuthErrorState === "503") {
+    btn.className = "px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-red-950/50 text-red-300 border border-red-500/50 hover:border-red-400 transition flex items-center";
+    icon.className = "fa-solid fa-triangle-exclamation mr-1.5 text-red-400";
+    text.textContent = "Server Auth";
+  } else if (lastAuthErrorState === "401") {
+    btn.className = "px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-amber-950/50 text-amber-300 border border-amber-500/50 hover:border-amber-400 transition flex items-center";
+    icon.className = "fa-solid fa-lock mr-1.5 text-amber-400";
+    text.textContent = "Auth Needed";
+  } else if (hasToken) {
+    btn.className = "px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-emerald-950/40 text-emerald-300 border border-emerald-500/40 hover:border-emerald-400 transition flex items-center";
+    icon.className = "fa-solid fa-key mr-1.5 text-emerald-400";
+    text.textContent = "Auth Set";
+  } else {
+    btn.className = "px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-slate-800 text-slate-300 border border-slate-700 hover:border-blue-500 transition flex items-center";
+    icon.className = "fa-solid fa-key mr-1.5 text-slate-400";
+    text.textContent = "Auth";
+  }
+}
+
+function showAuthBanner(kind, message) {
+  lastAuthErrorState = kind;
+  const banner = document.getElementById("apiAuthBanner");
+  const box = document.getElementById("apiAuthBannerBox");
+  const icon = document.getElementById("apiAuthBannerIcon");
+  const msgEl = document.getElementById("apiAuthBannerMessage");
+  const actionBtn = document.getElementById("apiAuthBannerActionBtn");
+  if (banner && box && icon && msgEl) {
+    banner.classList.remove("hidden");
+    msgEl.textContent = message;
+    if (kind === "503") {
+      box.className = "rounded-xl border border-red-500/40 bg-red-950/30 px-4 py-2.5 flex items-center justify-between gap-3 text-xs text-red-200";
+      icon.className = "fa-solid fa-server text-red-400 flex-shrink-0";
+      if (actionBtn) actionBtn.classList.add("hidden");
+    } else {
+      box.className = "rounded-xl border border-amber-500/40 bg-amber-950/30 px-4 py-2.5 flex items-center justify-between gap-3 text-xs text-amber-200";
+      icon.className = "fa-solid fa-lock text-amber-400 flex-shrink-0";
+      if (actionBtn) actionBtn.classList.remove("hidden");
+    }
+  }
+  updateAuthHeaderIndicator();
+}
+
+function hideAuthBanner() {
+  lastAuthErrorState = null;
+  const banner = document.getElementById("apiAuthBanner");
+  if (banner) banner.classList.add("hidden");
+  updateAuthHeaderIndicator();
+}
+
+function openApiAuthModal(customMessage) {
+  const modal = document.getElementById("apiAuthModal");
+  const input = document.getElementById("apiAuthTokenInput");
+  const msgEl = document.getElementById("apiAuthModalMessage");
+  if (!modal) return;
+  if (input) input.value = "";
+  if (msgEl) {
+    msgEl.className = "text-xs text-slate-400 min-h-[16px]";
+    msgEl.textContent = customMessage || (getApiToken()
+      ? "A session token is currently saved. Enter a new token to replace it or click Clear Token."
+      : "No session token saved yet.");
+  }
+  modal.classList.remove("hidden");
+  if (input) setTimeout(() => input.focus(), 50);
+}
+
+function closeApiAuthModal() {
+  const modal = document.getElementById("apiAuthModal");
+  const input = document.getElementById("apiAuthTokenInput");
+  if (input) input.value = "";
+  if (modal) modal.classList.add("hidden");
+}
+
+async function saveApiAuthToken() {
+  const input = document.getElementById("apiAuthTokenInput");
+  const msgEl = document.getElementById("apiAuthModalMessage");
+  const saveBtn = document.getElementById("apiAuthSaveBtn");
+  const token = input ? input.value.trim() : "";
+
+  if (!token) {
+    if (msgEl) {
+      msgEl.className = "text-xs text-amber-400 min-h-[16px]";
+      msgEl.textContent = "Please enter a non-empty API token.";
+    }
+    return;
+  }
+
+  if (saveBtn) saveBtn.disabled = true;
+  if (msgEl) {
+    msgEl.className = "text-xs text-slate-300 min-h-[16px]";
+    msgEl.textContent = "Verifying token...";
+  }
+  try {
+    const res = await fetch("/api/config", {
+      method: "GET",
+      credentials: "same-origin",
+      headers: { "X-API-Token": token },
+    });
+    if (res.status === 503) {
+      showAuthBanner("503", "Server API authentication token (PUSHKAR_API_TOKEN) is not configured on the server (HTTP 503).");
+      if (msgEl) {
+        msgEl.className = "text-xs text-red-400 min-h-[16px]";
+        msgEl.textContent = "Server PUSHKAR_API_TOKEN is not configured (HTTP 503).";
+      }
+      return;
+    }
+    if (!res.ok) {
+      if (msgEl) {
+        msgEl.className = "text-xs text-red-400 min-h-[16px]";
+        msgEl.textContent = res.status === 401 ? "Invalid API token (HTTP 401)." : `Verification failed (HTTP ${res.status}).`;
+      }
+      return;
+    }
+    setApiToken(token);
+    hideAuthBanner();
+    closeApiAuthModal();
+    await initApp();
+  } catch (e) {
+    if (msgEl) {
+      msgEl.className = "text-xs text-red-400 min-h-[16px]";
+      msgEl.textContent = "Network error while verifying token.";
+    }
+  } finally {
+    if (saveBtn) saveBtn.disabled = false;
+  }
+}
+
+async function clearApiAuthToken() {
+  clearApiToken();
+  closeApiAuthModal();
+  await initApp();
+}
+
+async function apiFetch(url, options = {}) {
+  const opts = { ...options };
+  // Preserve browser-managed credentials (e.g. Caddy Basic Auth) on same-origin requests
+  opts.credentials = "same-origin";
+  const headers = new Headers(options.headers || {});
+  const isSameOriginApi = typeof url === "string" && url.startsWith("/api/");
+  const token = getApiToken();
+  if (isSameOriginApi && token && !headers.has("X-API-Token")) {
+    headers.set("X-API-Token", token);
+  }
+  opts.headers = headers;
+
+  const res = await fetch(url, opts);
+  if (isSameOriginApi) {
+    if (res.status === 503) {
+      let detail = "Server API authentication token (PUSHKAR_API_TOKEN) is not configured (HTTP 503).";
+      try {
+        const clone = res.clone();
+        const body = await clone.json();
+        detail = formatApiError(body, 503);
+      } catch (_) {}
+      showAuthBanner("503", detail);
+    } else if (res.status === 401) {
+      showAuthBanner("401", "API authentication required (HTTP 401). Enter PUSHKAR_API_TOKEN or configure Caddy to inject X-API-Token.");
+      if (!hasPromptedAuthThisSession) {
+        hasPromptedAuthThisSession = true;
+      }
+    } else if (res.ok && url !== "/api/status" && url !== "/api/health" && !url.startsWith("/api/scanner/") && url !== "/api/fees/live") {
+      if (lastAuthErrorState !== null) {
+        hideAuthBanner();
+      }
+    }
+  }
+  return res;
+}
+
 // Initialization
 document.addEventListener("DOMContentLoaded", () => {
+  updateAuthHeaderIndicator();
   initApp();
   runCalculator();
 
@@ -39,7 +268,7 @@ async function initApp() {
 
 async function fetchStatus() {
   try {
-    const res = await fetch("/api/status");
+    const res = await apiFetch("/api/status");
     const data = await res.json();
     const modeBadge = document.getElementById("modeBadge");
     if (modeBadge) {
@@ -60,7 +289,7 @@ async function fetchStatus() {
 
 async function fetchCountdown() {
   try {
-    const res = await fetch("/api/scanner/countdown");
+    const res = await apiFetch("/api/scanner/countdown");
     const data = await res.json();
 
     // Main banner countdown elements
@@ -96,7 +325,7 @@ async function loadOpportunities() {
 
   const minSpread = document.getElementById("minSpreadSelect").value;
   try {
-    const res = await fetch(`/api/scanner/opportunities?min_spread=${minSpread}`);
+    const res = await apiFetch(`/api/scanner/opportunities?min_spread=${minSpread}`);
     const data = await res.json();
     opportunities = data.opportunities || [];
     renderOpportunitiesTable();
@@ -213,7 +442,9 @@ function renderOpportunitiesTable() {
           <i class="fa-solid fa-arrow-down mr-1 text-[9px]"></i> SHORT Delta + LONG CDCX
         </span>`;
 
-    const safetyBadge = `<span class="px-2 py-0.5 rounded text-[10px] font-semibold bg-${o.safety_color}-500/10 text-${o.safety_color}-400 border border-${o.safety_color}-500/20">${o.safety_rating}</span>`;
+    const allowedSafetyColors = { emerald: "emerald", blue: "blue", amber: "amber", slate: "slate", red: "red" };
+    const safeColor = allowedSafetyColors[o.safety_color] || "slate";
+    const safetyBadge = `<span class="px-2 py-0.5 rounded text-[10px] font-semibold bg-${safeColor}-500/10 text-${safeColor}-400 border border-${safeColor}-500/20">${escapeHtml(o.safety_rating)}</span>`;
 
     const topCoinBadge = o.is_major
       ? `<span class="ml-1.5 px-1.5 py-0.2 rounded text-[9px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40 tracking-wider">⭐ TOP COIN</span>`
@@ -227,9 +458,9 @@ function renderOpportunitiesTable() {
       <tr class="hover:bg-slate-800/40 transition group">
         <td class="py-3 px-4 font-sans">
           <div class="font-bold text-white text-sm flex items-center flex-wrap">
-            ${o.asset}
+            ${escapeHtml(o.asset)}
             ${topCoinBadge}
-            <span class="ml-1.5 text-[10px] text-slate-500 font-mono">${o.delta_symbol}</span>
+            <span class="ml-1.5 text-[10px] text-slate-500 font-mono">${escapeHtml(o.delta_symbol)}</span>
           </div>
           <div class="text-[10px] text-slate-400 font-mono">
             Delta: $${formatPrice(o.delta_price)} | CDCX: $${formatPrice(o.cdcx_price)}
@@ -261,7 +492,7 @@ function renderOpportunitiesTable() {
         <td class="py-3 px-4">${actionBadge}</td>
         <td class="py-3 px-4">${safetyBadge}</td>
         <td class="py-3 px-4 text-right">
-          <button onclick="openTradeModal('${o.asset}')" class="px-3 py-1 rounded-lg text-xs font-semibold bg-brand-600 hover:bg-brand-500 text-white transition shadow-md shadow-brand-500/20">
+          <button data-asset="${escapeHtml(o.asset)}" onclick="openTradeModal(this.dataset.asset)" class="px-3 py-1 rounded-lg text-xs font-semibold bg-brand-600 hover:bg-brand-500 text-white transition shadow-md shadow-brand-500/20">
             Hedge
           </button>
         </td>
@@ -283,7 +514,8 @@ function formatPrice(p) {
 // Portfolio & Active Positions
 async function loadPortfolio() {
   try {
-    const res = await fetch("/api/portfolio");
+    const res = await apiFetch("/api/portfolio");
+    if (!res.ok) return;
     portfolioData = await res.json();
     const s = portfolioData.summary;
 
@@ -330,24 +562,24 @@ function renderPositions() {
         <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800 pb-3">
           <div class="flex items-center space-x-3">
             <span class="w-8 h-8 rounded-lg bg-emerald-500/20 text-emerald-400 font-bold flex items-center justify-center font-mono text-xs">
-              ${p.asset}
+              ${escapeHtml(p.asset)}
             </span>
             <div>
               <div class="font-bold text-white text-sm flex items-center flex-wrap gap-1.5">
-                ${p.asset} Hedged Arbitrage
-                <span class="px-2 py-0.5 rounded text-[10px] font-semibold bg-purple-500/20 text-purple-300">${p.leverage}x Leverage</span>
+                ${escapeHtml(p.asset)} Hedged Arbitrage
+                <span class="px-2 py-0.5 rounded text-[10px] font-semibold bg-purple-500/20 text-purple-300">${escapeHtml(p.leverage)}x Leverage</span>
                 <span class="px-2 py-0.5 rounded text-[10px] font-bold ${p.mode === 'LIVE' ? 'bg-red-500/20 text-red-400 border border-red-500/40' : 'bg-blue-500/20 text-blue-400 border border-blue-500/40'}">
                   ${p.mode === 'LIVE' ? '● LIVE POSITION' : '○ PAPER POSITION'}
                 </span>
               </div>
-              <div class="text-[11px] text-slate-400">Entry: ${p.entry_time} | Margin: ₹${p.capital_inr.toLocaleString()}</div>
+              <div class="text-[11px] text-slate-400">Entry: ${escapeHtml(p.entry_time)} | Margin: ₹${p.capital_inr.toLocaleString()}</div>
             </div>
           </div>
           <div class="flex items-center space-x-2">
-            <button onclick="triggerFundingAccrual('${p.id}')" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600/30 text-emerald-300 hover:bg-emerald-600/50 transition">
+            <button data-position-id="${escapeHtml(p.id)}" onclick="triggerFundingAccrual(this.dataset.positionId)" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600/30 text-emerald-300 hover:bg-emerald-600/50 transition">
               <i class="fa-solid fa-coins mr-1"></i> Accrue 8h Cycle
             </button>
-            <button onclick="closePosition('${p.id}')" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-red-600/20 text-red-300 hover:bg-red-600/40 transition">
+            <button data-position-id="${escapeHtml(p.id)}" onclick="closePosition(this.dataset.positionId)" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-red-600/20 text-red-300 hover:bg-red-600/40 transition">
               <i class="fa-solid fa-lock-open mr-1"></i> Close & Take Profit
             </button>
           </div>
@@ -359,10 +591,10 @@ function renderPositions() {
           <div class="bg-slate-900/60 p-3 rounded-xl border border-cyan-900/40 space-y-1">
             <div class="flex justify-between items-center text-cyan-400 font-bold">
               <span>LEG 1: DELTA INDIA</span>
-              <span class="px-1.5 py-0.5 rounded text-[10px] ${legD.side === 'LONG' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-red-500/20 text-red-400'}">${legD.side}</span>
+              <span class="px-1.5 py-0.5 rounded text-[10px] ${legD.side === 'LONG' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-red-500/20 text-red-400'}">${escapeHtml(legD.side)}</span>
             </div>
             <div class="flex justify-between text-slate-300">
-              <span>Symbol:</span> <span>${legD.symbol}</span>
+              <span>Symbol:</span> <span>${escapeHtml(legD.symbol)}</span>
             </div>
             <div class="flex justify-between text-slate-300">
               <span>Entry / Mark Price:</span> <span>$${formatPrice(legD.entry_price)} / $${formatPrice(legD.current_price)}</span>
@@ -376,10 +608,10 @@ function renderPositions() {
           <div class="bg-slate-900/60 p-3 rounded-xl border border-purple-900/40 space-y-1">
             <div class="flex justify-between items-center text-purple-400 font-bold">
               <span>LEG 2: COINDCX FUTURES</span>
-              <span class="px-1.5 py-0.5 rounded text-[10px] ${legC.side === 'LONG' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-red-500/20 text-red-400'}">${legC.side}</span>
+              <span class="px-1.5 py-0.5 rounded text-[10px] ${legC.side === 'LONG' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-red-500/20 text-red-400'}">${escapeHtml(legC.side)}</span>
             </div>
             <div class="flex justify-between text-slate-300">
-              <span>Symbol:</span> <span>${legC.symbol}</span>
+              <span>Symbol:</span> <span>${escapeHtml(legC.symbol)}</span>
             </div>
             <div class="flex justify-between text-slate-300">
               <span>Entry / Mark Price:</span> <span>$${formatPrice(legC.entry_price)} / $${formatPrice(legC.current_price)}</span>
@@ -512,7 +744,7 @@ async function confirmExecuteTrade() {
   const leverage = parseInt(document.getElementById("tradeLeverage").value) || 2;
 
   try {
-    const res = await fetch("/api/trade/execute", {
+    const res = await apiFetch("/api/trade/execute", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -545,7 +777,7 @@ async function confirmExecuteTrade() {
 
 async function triggerFundingAccrual(posId) {
   try {
-    const res = await fetch("/api/trade/accrue-funding", {
+    const res = await apiFetch("/api/trade/accrue-funding", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ position_id: posId })
@@ -580,7 +812,7 @@ async function simulateGlobalFundingCycle() {
 async function closePosition(posId) {
   if (!confirm("Are you sure you want to close this hedged position and take profit?")) return;
   try {
-    const res = await fetch("/api/trade/close", {
+    const res = await apiFetch("/api/trade/close", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ position_id: posId })
@@ -599,7 +831,7 @@ async function closePosition(posId) {
 async function resetPortfolioModal() {
   if (!confirm("Reset paper trading portfolio balance back to ₹2,00,000 INR?")) return;
   try {
-    await fetch("/api/portfolio/reset", { method: "POST" });
+    await apiFetch("/api/portfolio/reset", { method: "POST" });
     await loadPortfolio();
   } catch (e) {
     console.error(e);
@@ -639,7 +871,8 @@ let botConfigInputsLoaded = false;
 
 async function fetchBotStatus() {
   try {
-    const res = await fetch("/api/bot/status");
+    const res = await apiFetch("/api/bot/status");
+    if (!res.ok) return;
     botState = await res.json();
     renderBotUI();
   } catch (e) {
@@ -756,9 +989,9 @@ function renderBotLogs(logs) {
 
     return `
       <div class="flex items-start space-x-2 py-0.5 border-b border-slate-900">
-        <span class="text-slate-500 whitespace-nowrap text-[10px]">[${l.time}]</span>
-        <span class="px-1 py-0.2 rounded text-[9px] font-bold uppercase tracking-wider ${badgeClass}">${l.level}</span>
-        <span class="${colorClass} flex-1 break-words">${l.message}</span>
+        <span class="text-slate-500 whitespace-nowrap text-[10px]">[${escapeHtml(l.time)}]</span>
+        <span class="px-1 py-0.2 rounded text-[9px] font-bold uppercase tracking-wider ${badgeClass}">${escapeHtml(l.level)}</span>
+        <span class="${colorClass} flex-1 break-words">${escapeHtml(l.message)}</span>
       </div>
     `;
   }).join("");
@@ -769,7 +1002,7 @@ function renderBotLogs(logs) {
 
 async function toggleBot(enable) {
   try {
-    const res = await fetch("/api/bot/toggle", {
+    const res = await apiFetch("/api/bot/toggle", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ enabled: enable })
@@ -803,7 +1036,7 @@ async function saveBotConfig() {
   const autoClose = document.getElementById("botAutoClose").checked ? 1 : 0;
 
   try {
-    const res = await fetch("/api/bot/config", {
+    const res = await apiFetch("/api/bot/config", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -849,7 +1082,7 @@ async function openSettingsModal() {
   const statusEl = document.getElementById("settingsSaveMessage");
   if (statusEl) statusEl.textContent = "Saved API credentials are never displayed. Leave fields blank to keep them.";
   try {
-    const res = await fetch("/api/config");
+    const res = await apiFetch("/api/config");
     if (!res.ok) throw new Error(`Could not load configuration (HTTP ${res.status}).`);
     const data = await res.json();
     if (statusEl) {
@@ -899,14 +1132,14 @@ async function saveSettings() {
   if (saveButton) saveButton.disabled = true;
   if (statusEl) statusEl.textContent = "Saving settings...";
   try {
-    const res = await fetch("/api/config", {
+    const res = await apiFetch("/api/config", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body)
     });
     const d = await res.json();
     if (!res.ok || !d.success) {
-      throw new Error(d.detail || d.message || `Save failed (HTTP ${res.status}).`);
+      throw new Error(formatApiError(d, res.status));
     }
     if (statusEl) statusEl.textContent = "Settings saved.";
     document.getElementById("settingDeltaKey").value = "";
@@ -954,7 +1187,8 @@ let brokerBalanceData = null;
 
 async function fetchBrokerStatus() {
   try {
-    const res = await fetch("/api/brokers/status");
+    const res = await apiFetch("/api/brokers/status");
+    if (!res.ok) return;
     brokerData = await res.json();
     renderBrokerIndicators();
   } catch (e) {
@@ -964,7 +1198,7 @@ async function fetchBrokerStatus() {
 
 async function fetchBrokerBalances() {
   try {
-    const res = await fetch("/api/brokers/balances");
+    const res = await apiFetch("/api/brokers/balances");
     if (!res.ok) throw new Error(`Balance request failed (HTTP ${res.status}).`);
     brokerBalanceData = await res.json();
     renderBrokerBalances();
@@ -1053,30 +1287,40 @@ function renderBrokerBalances() {
 
 
 
+function renderBrokerPill(el, label, info) {
+  if (!el) return;
+  const connected = Boolean(info && info.connected);
+  const statusText = (info && (info.broker_status || info.feed_status)) || (connected ? "CONNECTED" : "DISCONNECTED");
+  const latency = (info && typeof info.latency_ms === "number") ? ` ${info.latency_ms}ms` : "";
+
+  if (!connected) {
+    el.className = "px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-red-500/15 text-red-400 border border-red-500/40 flex items-center hover:bg-red-500/25 transition cursor-pointer";
+    el.innerHTML = `
+      <span class="w-2 h-2 rounded-full bg-red-400 mr-1.5"></span>
+      <span class="hidden sm:inline font-sans">${escapeHtml(label)}:</span>
+      <span class="text-white font-bold font-mono ml-1">${escapeHtml(statusText)}</span>
+    `;
+    return;
+  }
+
+  const isPublicOnly = statusText === "PUBLIC_ONLY";
+  const colorClasses = isPublicOnly
+    ? "bg-blue-500/15 text-blue-300 border-blue-500/40 hover:bg-blue-500/25"
+    : "bg-emerald-500/15 text-emerald-400 border-emerald-500/40 hover:bg-emerald-500/25 shadow-sm shadow-emerald-500/10";
+  const dotClass = isPublicOnly ? "bg-blue-400" : "bg-emerald-400 animate-pulse";
+
+  el.className = `px-2.5 py-1.5 rounded-xl text-xs font-semibold ${colorClasses} border flex items-center transition cursor-pointer`;
+  el.innerHTML = `
+    <span class="w-2 h-2 rounded-full ${dotClass} mr-1.5"></span>
+    <span class="hidden sm:inline font-sans">${escapeHtml(label)}:</span>
+    <span class="text-white font-bold font-mono ml-1">${escapeHtml(statusText)}${escapeHtml(latency)}</span>
+  `;
+}
+
 function renderBrokerIndicators() {
   if (!brokerData) return;
-  const d = brokerData.delta;
-  const c = brokerData.coindcx;
-
-  const deltaPill = document.getElementById("deltaStatusPill");
-  if (deltaPill) {
-    deltaPill.className = "px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-emerald-500/15 text-emerald-400 border border-emerald-500/40 flex items-center hover:bg-emerald-500/25 transition shadow-sm shadow-emerald-500/10 cursor-pointer";
-    deltaPill.innerHTML = `
-      <span class="w-2 h-2 rounded-full bg-emerald-400 mr-1.5 animate-pulse"></span>
-      <span class="hidden sm:inline font-sans">DELTA INDIA:</span>
-      <span class="text-white font-bold font-mono ml-1">CONNECTED</span>
-    `;
-  }
-
-  const cdcxPill = document.getElementById("coindcxStatusPill");
-  if (cdcxPill) {
-    cdcxPill.className = "px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-emerald-500/15 text-emerald-400 border border-emerald-500/40 flex items-center hover:bg-emerald-500/25 transition shadow-sm shadow-emerald-500/10 cursor-pointer";
-    cdcxPill.innerHTML = `
-      <span class="w-2 h-2 rounded-full bg-emerald-400 mr-1.5 animate-pulse"></span>
-      <span class="hidden sm:inline font-sans">COINDCX:</span>
-      <span class="text-white font-bold font-mono ml-1">CONNECTED</span>
-    `;
-  }
+  renderBrokerPill(document.getElementById("deltaStatusPill"), "DELTA INDIA", brokerData.delta);
+  renderBrokerPill(document.getElementById("coindcxStatusPill"), "COINDCX", brokerData.coindcx);
 }
 
 
@@ -1098,7 +1342,7 @@ async function testBrokerAuth(broker) {
   }
 
   try {
-    const res = await fetch("/api/brokers/test", {
+    const res = await apiFetch("/api/brokers/test", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ broker: broker })
@@ -1142,7 +1386,7 @@ function closeFeeModal() {
 
 async function fetchLiveFees() {
   try {
-    const res = await fetch("/api/fees/live");
+    const res = await apiFetch("/api/fees/live");
     liveFeeData = await res.json();
     renderFeeModal();
   } catch (e) {
@@ -1185,7 +1429,7 @@ function renderFeeModal() {
       const rt = o.roundtrip_fee_pct || 0.08;
       return `
         <tr>
-          <td class="py-1.5 font-semibold text-white">${o.asset} <span class="text-[9px] text-slate-500 font-mono">${o.delta_symbol}</span></td>
+          <td class="py-1.5 font-semibold text-white">${escapeHtml(o.asset)} <span class="text-[9px] text-slate-500 font-mono">${escapeHtml(o.delta_symbol)}</span></td>
           <td class="py-1.5 text-emerald-400 font-bold">${dM.toFixed(2)}%</td>
           <td class="py-1.5 text-slate-400">${dT.toFixed(2)}%</td>
           <td class="py-1.5 text-purple-400 font-semibold">${cM.toFixed(2)}%</td>
@@ -1201,7 +1445,7 @@ function renderFeeModal() {
 // ==========================================
 async function fetchTradingMode() {
   try {
-    const res = await fetch("/api/trading/mode");
+    const res = await apiFetch("/api/trading/mode");
     if (!res.ok) return;
     const data = await res.json();
     tradingModeData = data;
@@ -1214,25 +1458,32 @@ async function fetchTradingMode() {
 
 function updateTradingModeUI(data) {
   const isLive = (data.mode === "LIVE");
+  const isLocked = Boolean(data.paper_only_lock);
   const toggle = document.getElementById("tradingModeToggle");
-  if (toggle) toggle.checked = isLive;
+  if (toggle) {
+    toggle.checked = isLive && !isLocked;
+    toggle.disabled = isLocked;
+    toggle.title = isLocked ? "Locked to PAPER-only mode (Phase 2 security policy)" : "Switch trading mode";
+  }
 
   // Header Mode Badge
   const badge = document.getElementById("tradingModeBadge");
   if (badge) {
-    if (isLive) {
+    if (isLive && !isLocked) {
       badge.className = "text-[11px] px-2.5 py-0.5 rounded-full font-bold bg-red-500/20 text-red-400 border border-red-500/50 flex items-center shadow-lg shadow-red-950 animate-pulse";
       badge.innerHTML = '<i class="fa-solid fa-triangle-exclamation mr-1.5 text-red-400"></i> LIVE TRADING — REAL MONEY';
     } else {
       badge.className = "text-[11px] px-2.5 py-0.5 rounded-full font-bold bg-blue-500/20 text-blue-400 border border-blue-500/40 flex items-center shadow-sm";
-      badge.innerHTML = '<i class="fa-solid fa-flask mr-1.5 text-blue-400"></i> PAPER TRADING — SIMULATION ONLY';
+      badge.innerHTML = isLocked
+        ? '<i class="fa-solid fa-lock mr-1.5 text-blue-400"></i> PAPER-ONLY LOCK — SIMULATION ONLY'
+        : '<i class="fa-solid fa-flask mr-1.5 text-blue-400"></i> PAPER TRADING — SIMULATION ONLY';
     }
   }
 
   // Top Sticky Banner
   const banner = document.getElementById("liveTradingBanner");
   if (banner) {
-    if (isLive) {
+    if (isLive && !isLocked) {
       banner.classList.remove("hidden");
     } else {
       banner.classList.add("hidden");
@@ -1269,7 +1520,10 @@ function updateTradingModeUI(data) {
   // Header Safety Status Indicator
   const safetyEl = document.getElementById("headerSafetyStatus");
   if (safetyEl) {
-    if (data.live_eligible) {
+    if (isLocked) {
+      safetyEl.className = "text-blue-400 hover:text-blue-300 flex items-center transition cursor-pointer font-semibold";
+      safetyEl.innerHTML = '<i class="fa-solid fa-lock mr-1 text-blue-400"></i> Safety: PAPER Lock';
+    } else if (data.live_eligible) {
       safetyEl.className = "text-emerald-400 hover:text-emerald-300 flex items-center transition cursor-pointer font-semibold";
       safetyEl.innerHTML = '<i class="fa-solid fa-shield-check mr-1 text-emerald-400"></i> Safety: Ready';
     } else {
@@ -1281,6 +1535,12 @@ function updateTradingModeUI(data) {
 }
 
 function onTradingModeToggleChange(checked) {
+  if (tradingModeData && tradingModeData.paper_only_lock) {
+    const toggle = document.getElementById("tradingModeToggle");
+    if (toggle) toggle.checked = false;
+    alert("LIVE trading is disabled by the server-side PAPER-only lock.");
+    return;
+  }
   if (checked) {
     // Attempting to switch to LIVE
     // Revert visual toggle until explicitly confirmed
@@ -1315,16 +1575,26 @@ async function renderPreLiveChecks() {
   const errorItems = document.getElementById("liveSafetyErrorItems");
 
   try {
-    const res = await fetch("/api/trading/mode");
+    const res = await apiFetch("/api/trading/mode");
+    if (!res.ok) return;
     const data = await res.json();
     tradingModeData = data;
 
-    if (data.live_eligible) {
+    if (data.live_eligible && !data.paper_only_lock) {
       if (summaryEl) {
         summaryEl.className = "text-emerald-400 font-mono font-bold text-[11px] flex items-center";
         summaryEl.innerHTML = '<i class="fa-solid fa-circle-check mr-1"></i> ALL 10 SAFETY CHECKS PASSED';
       }
       if (errorAlert) errorAlert.classList.add("hidden");
+    } else if (data.paper_only_lock) {
+      if (summaryEl) {
+        summaryEl.className = "text-blue-400 font-mono font-bold text-[11px] flex items-center";
+        summaryEl.innerHTML = '<i class="fa-solid fa-lock mr-1"></i> PAPER-ONLY LOCK ACTIVE';
+      }
+      if (errorAlert && errorItems) {
+        errorAlert.classList.remove("hidden");
+        errorItems.innerHTML = '<li><strong>PAPER-Only Lock</strong>: LIVE trading is disabled server-side and cannot be enabled via API.</li>';
+      }
     } else {
       if (summaryEl) {
         summaryEl.className = "text-red-400 font-mono font-bold text-[11px] flex items-center";
@@ -1332,7 +1602,7 @@ async function renderPreLiveChecks() {
       }
       if (errorAlert && errorItems) {
         errorAlert.classList.remove("hidden");
-        errorItems.innerHTML = data.failed_checks.map(c => `<li><strong>${c.name}</strong>: ${c.details}</li>`).join("");
+        errorItems.innerHTML = data.failed_checks.map(c => `<li><strong>${escapeHtml(c.name)}</strong>: ${escapeHtml(c.message || c.details || "")}</li>`).join("");
       }
     }
 
@@ -1341,7 +1611,7 @@ async function renderPreLiveChecks() {
         <div class="flex items-center justify-between p-1.5 rounded bg-black/40 border ${c.passed ? 'border-emerald-950/60 text-slate-300' : 'border-red-900/60 text-red-300'}">
           <div class="flex items-center space-x-1.5 truncate">
             <i class="fa-solid ${c.passed ? 'fa-check text-emerald-400' : 'fa-xmark text-red-400'} text-xs"></i>
-            <span class="truncate">${c.name}</span>
+            <span class="truncate">${escapeHtml(c.name)}</span>
           </div>
           <span class="text-[10px] px-1.5 py-0.2 rounded font-mono ${c.passed ? 'bg-emerald-500/10 text-emerald-400' : 'bg-red-500/20 text-red-400'}">
             ${c.passed ? 'PASSED' : 'BLOCKED'}
@@ -1360,7 +1630,7 @@ function checkLiveConfirmPhrase() {
   if (!input || !btn) return;
 
   const phraseMatches = (input.value.trim().toUpperCase() === "ENABLE LIVE TRADING");
-  const isEligible = (tradingModeData && tradingModeData.live_eligible);
+  const isEligible = Boolean(tradingModeData && tradingModeData.live_eligible && !tradingModeData.paper_only_lock);
 
   if (phraseMatches && isEligible) {
     btn.disabled = false;
@@ -1377,7 +1647,7 @@ async function submitSwitchToLive() {
   }
 
   try {
-    const res = await fetch("/api/trading/mode", {
+    const res = await apiFetch("/api/trading/mode", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -1388,7 +1658,7 @@ async function submitSwitchToLive() {
     });
     const data = await res.json();
     if (!res.ok) {
-      alert(`Failed to activate LIVE mode:\n${data.detail || data.message || "Unknown error"}`);
+      alert(`Failed to activate LIVE mode:\n${formatApiError(data, res.status)}`);
       return;
     }
     cancelLiveModeSwitch();
@@ -1433,7 +1703,7 @@ function closeLiveToPaperModal() {
 
 async function confirmSwitchToPaper() {
   try {
-    const res = await fetch("/api/trading/mode", {
+    const res = await apiFetch("/api/trading/mode", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -1472,7 +1742,7 @@ async function renderFullSafetyModal() {
   if (!listEl) return;
 
   try {
-    const res = await fetch("/api/trading/mode");
+    const res = await apiFetch("/api/trading/mode");
     const data = await res.json();
 
     if (statusEl) {
@@ -1503,13 +1773,13 @@ async function renderFullSafetyModal() {
               <span class="w-5 h-5 rounded-full flex items-center justify-center mr-2 text-xs ${c.passed ? 'bg-emerald-500/20 text-emerald-400' : 'bg-red-500/20 text-red-400'}">
                 ${c.passed ? '✓' : '✕'}
               </span>
-              ${i + 1}. ${c.name}
+              ${i + 1}. ${escapeHtml(c.name)}
             </div>
             <span class="text-[10px] px-2 py-0.5 rounded font-mono ${c.passed ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/30' : 'bg-red-500/20 text-red-400 border border-red-500/40'}">
               ${c.passed ? 'PASSED' : 'BLOCKED'}
             </span>
           </div>
-          <p class="text-[11px] text-slate-400 pl-7 font-sans">${c.details}</p>
+          <p class="text-[11px] text-slate-400 pl-7 font-sans">${escapeHtml(c.message || c.details || "")}</p>
           ${extraAction}
         </div>
       `;
@@ -1521,7 +1791,7 @@ async function renderFullSafetyModal() {
 
 async function resetCircuitBreaker() {
   try {
-    const res = await fetch("/api/risk/circuit-breaker/reset", { method: "POST" });
+    const res = await apiFetch("/api/risk/circuit-breaker/reset", { method: "POST" });
     const data = await res.json();
     if (data.success) {
       const banner = document.getElementById("circuitBreakerBanner");
@@ -1552,9 +1822,9 @@ async function loadLedgerAndJournal() {
 
   try {
     const [resLedger, resJournal, resSummary] = await Promise.all([
-      fetch("/api/ledger/history?limit=300"),
-      fetch("/api/ledger/journal"),
-      fetch("/api/ledger/summary")
+      apiFetch("/api/ledger/history?limit=300"),
+      apiFetch("/api/ledger/journal"),
+      apiFetch("/api/ledger/summary")
     ]);
 
     if (!resLedger.ok || !resJournal.ok || !resSummary.ok) {
@@ -1697,7 +1967,7 @@ function renderDailyJournal() {
         icon = '<i class="fa-solid fa-coins text-amber-400"></i>';
         typeBadge = '<span class="px-1.5 py-0.5 rounded text-[9px] font-mono bg-amber-500/20 text-amber-300">FUNDING</span>';
         const earnedVal = (typeof ev.earned_inr === 'number') ? ev.earned_inr.toFixed(2) : '0.00';
-        outcome = `Payout: <b class="text-emerald-400">+₹${earnedVal}</b> (Cycle #${ev.cycle_number || 1})`;
+        outcome = `Payout: <b class="text-emerald-400">+₹${earnedVal}</b> (Cycle #${escapeHtml(ev.cycle_number || 1)})`;
       } else if (ev.type === "EXIT") {
         icon = '<i class="fa-solid fa-flag-checkered text-emerald-400"></i>';
         typeBadge = '<span class="px-1.5 py-0.5 rounded text-[9px] font-mono bg-emerald-500/20 text-emerald-300">EXIT</span>';
@@ -1709,11 +1979,11 @@ function renderDailyJournal() {
       return `
         <div class="flex items-center justify-between p-2 rounded-lg bg-black/40 border border-slate-800/80 text-[11px] font-mono hover:border-slate-700 transition">
           <div class="flex items-center space-x-2 truncate">
-            <span class="text-slate-500 text-[10px]">${ev.time_ist || ''}</span>
+            <span class="text-slate-500 text-[10px]">${escapeHtml(ev.time_ist || '')}</span>
             ${icon}
             ${typeBadge}
-            <strong class="text-white">${ev.asset || 'N/A'}</strong>
-            <span class="text-[9px] px-1 py-0.2 rounded ${ev.mode === 'LIVE' ? 'bg-red-500/20 text-red-300' : 'bg-blue-500/20 text-blue-300'}">${ev.mode || 'PAPER'}</span>
+            <strong class="text-white">${escapeHtml(ev.asset || 'N/A')}</strong>
+            <span class="text-[9px] px-1 py-0.2 rounded ${ev.mode === 'LIVE' ? 'bg-red-500/20 text-red-300' : 'bg-blue-500/20 text-blue-300'}">${escapeHtml(ev.mode || 'PAPER')}</span>
           </div>
           <div class="text-right truncate ml-2">
             ${outcome}
@@ -1732,11 +2002,11 @@ function renderDailyJournal() {
             </div>
             <div>
               <div class="flex items-center space-x-2">
-                <h4 class="font-bold text-white text-base">${day.date}</h4>
-                <span class="text-xs text-slate-400 font-normal">(${day.day_name || ''})</span>
+                <h4 class="font-bold text-white text-base">${escapeHtml(day.date)}</h4>
+                <span class="text-xs text-slate-400 font-normal">(${escapeHtml(day.day_name || '')})</span>
                 ${statusBadge}
               </div>
-              <p class="text-xs text-slate-400">${day.trades_closed || 0} closed settlements • ${day.trades_opened || 0} trade entries</p>
+              <p class="text-xs text-slate-400">${escapeHtml(day.trades_closed || 0)} closed settlements • ${escapeHtml(day.trades_opened || 0)} trade entries</p>
             </div>
           </div>
           <div class="text-left sm:text-right">
@@ -1776,16 +2046,16 @@ function renderDailyJournal() {
           <div class="flex items-center text-amber-400 font-bold text-[11px] uppercase tracking-wider">
             <i class="fa-solid fa-pen-fancy mr-1.5"></i> Daily Algorithmic Journal Analysis
           </div>
-          <p class="font-sans text-[11px]">${day.journal_note || 'Delta-neutral funding arbitrage executed smoothly with maker limit fills.'}</p>
+          <p class="font-sans text-[11px]">${escapeHtml(day.journal_note || 'Delta-neutral funding arbitrage executed smoothly with maker limit fills.')}</p>
         </div>
 
         <!-- Expandable Events List Accordion -->
         <div class="pt-1">
-          <button onclick="toggleDayAccordion('${day.date}')" class="text-xs text-blue-400 hover:text-blue-300 font-semibold flex items-center transition">
-            <i id="accordionIcon-${day.date}" class="fa-solid fa-chevron-right mr-1.5 text-[10px] transition-transform"></i>
-            <span>View All Logged Events for ${day.date} (${(day.events || []).length} events)</span>
+          <button data-date="${escapeHtml(day.date)}" onclick="toggleDayAccordion(this.dataset.date)" class="text-xs text-blue-400 hover:text-blue-300 font-semibold flex items-center transition">
+            <i id="accordionIcon-${escapeHtml(day.date)}" class="fa-solid fa-chevron-right mr-1.5 text-[10px] transition-transform"></i>
+            <span>View All Logged Events for ${escapeHtml(day.date)} (${(day.events || []).length} events)</span>
           </button>
-          <div id="accordionContent-${day.date}" class="hidden mt-3 space-y-1.5 pl-2 border-l-2 border-slate-800">
+          <div id="accordionContent-${escapeHtml(day.date)}" class="hidden mt-3 space-y-1.5 pl-2 border-l-2 border-slate-800">
             ${eventsHtml || '<div class="text-slate-500 text-xs py-2">No individual events logged for this day.</div>'}
           </div>
         </div>
@@ -1848,7 +2118,7 @@ function renderLedgerTable() {
     } else if (e.event_type === "TRADE_CLOSE") {
       typeBadge = '<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 font-mono">EXIT</span>';
     } else {
-      typeBadge = `<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-800 text-slate-300 font-mono">${e.event_type}</span>`;
+      typeBadge = `<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-800 text-slate-300 font-mono">${escapeHtml(e.event_type)}</span>`;
     }
 
     const modeBadge = (e.mode === "LIVE")
@@ -1860,16 +2130,16 @@ function renderLedgerTable() {
 
     const deltaInfo = legD.symbol ? `
       <div>
-        <span class="font-bold text-cyan-400">${legD.side || ''}</span>
-        <span class="text-white ml-1">${legD.symbol}</span>
+        <span class="font-bold text-cyan-400">${escapeHtml(legD.side || '')}</span>
+        <span class="text-white ml-1">${escapeHtml(legD.symbol)}</span>
         <div class="text-[10px] text-slate-500">$${formatPrice(legD.entry_price || 0)}</div>
       </div>
     ` : '<span class="text-slate-500">-</span>';
 
     const cdcxInfo = legC.symbol ? `
       <div>
-        <span class="font-bold text-purple-400">${legC.side || ''}</span>
-        <span class="text-white ml-1">${legC.symbol}</span>
+        <span class="font-bold text-purple-400">${escapeHtml(legC.side || '')}</span>
+        <span class="text-white ml-1">${escapeHtml(legC.symbol)}</span>
         <div class="text-[10px] text-slate-500">$${formatPrice(legC.entry_price || 0)}</div>
       </div>
     ` : '<span class="text-slate-500">-</span>';
@@ -1894,25 +2164,25 @@ function renderLedgerTable() {
     return `
       <tr class="hover:bg-slate-900/50 transition">
         <td class="py-2.5 px-4 font-mono text-[11px] text-slate-400 whitespace-nowrap">
-          <div>${e.timestamp_ist || e.date}</div>
-          <div class="text-[9px] text-slate-600">${e.event_id}</div>
+          <div>${escapeHtml(e.timestamp_ist || e.date)}</div>
+          <div class="text-[9px] text-slate-600">${escapeHtml(e.event_id)}</div>
         </td>
         <td class="py-2.5 px-3 whitespace-nowrap">${typeBadge}</td>
         <td class="py-2.5 px-3 whitespace-nowrap">
-          <strong class="text-white">${e.asset}</strong>
+          <strong class="text-white">${escapeHtml(e.asset)}</strong>
           ${modeBadge}
         </td>
         <td class="py-2.5 px-4 font-mono text-xs whitespace-nowrap">${deltaInfo}</td>
         <td class="py-2.5 px-4 font-mono text-xs whitespace-nowrap">${cdcxInfo}</td>
         <td class="py-2.5 px-3 font-mono text-xs text-right whitespace-nowrap">
           ${e.capital_inr ? `₹${(e.capital_inr).toLocaleString()}` : '-'}
-          ${e.leverage ? `<span class="text-purple-400 text-[10px] block">${e.leverage}x Lev</span>` : ''}
+          ${e.leverage ? `<span class="text-purple-400 text-[10px] block">${escapeHtml(e.leverage)}x Lev</span>` : ''}
         </td>
         <td class="py-2.5 px-3 font-mono text-xs text-right text-cyan-400 font-semibold whitespace-nowrap">${spreadText}</td>
         <td class="py-2.5 px-3 font-mono text-xs text-right text-slate-400 whitespace-nowrap">${feesText}</td>
         <td class="py-2.5 px-4 font-mono text-xs text-right whitespace-nowrap">${pnlText}</td>
         <td class="py-2.5 px-3 text-center whitespace-nowrap">
-          <button onclick="openTradeReceiptModal('${e.event_id}')" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-[11px] transition" title="View Trade Execution Receipt">
+          <button data-event-id="${escapeHtml(e.event_id)}" onclick="openTradeReceiptModal(this.dataset.eventId)" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-[11px] transition" title="View Trade Execution Receipt">
             <i class="fa-regular fa-file-lines mr-1"></i> Receipt
           </button>
         </td>
@@ -1925,8 +2195,33 @@ function filterLedgerTable() {
   renderLedgerTable();
 }
 
-function downloadLedgerCsv() {
-  window.open("/api/ledger/export", "_blank");
+async function downloadLedgerCsv() {
+  try {
+    const res = await apiFetch("/api/ledger/export");
+    if (!res.ok) {
+      let msg = `CSV export failed (HTTP ${res.status}).`;
+      try {
+        const body = await res.json();
+        msg = formatApiError(body, res.status);
+      } catch (_) {}
+      alert(msg);
+      return;
+    }
+    const disposition = res.headers.get("Content-Disposition") || "";
+    const match = disposition.match(/filename="?([^";]+)"?/i);
+    const filename = (match && match[1]) ? match[1] : "Pushkar_Arbitrage_Trade_Ledger.csv";
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  } catch (e) {
+    alert(`CSV export failed: ${e.message || e}`);
+  }
 }
 
 function openTradeReceiptModal(eventId) {
@@ -1950,15 +2245,15 @@ function openTradeReceiptModal(eventId) {
       <div>
         <span class="text-[10px] text-slate-400 uppercase font-sans">Arbitrage Asset Pair</span>
         <div class="text-base font-bold text-white flex items-center">
-          ${ev.asset} Hedged Arbitrage
+          ${escapeHtml(ev.asset)} Hedged Arbitrage
           <span class="ml-2 px-2 py-0.5 rounded text-[10px] font-bold ${isLive ? 'bg-red-500/20 text-red-400 border border-red-500/40' : 'bg-blue-500/20 text-blue-400 border border-blue-500/40'}">
-            ${ev.mode}
+            ${escapeHtml(ev.mode)}
           </span>
         </div>
       </div>
       <div class="text-right">
         <span class="text-[10px] text-slate-400 uppercase font-sans">Event Date & Time (IST)</span>
-        <div class="text-xs font-bold text-emerald-400">${ev.timestamp_ist || ev.date}</div>
+        <div class="text-xs font-bold text-emerald-400">${escapeHtml(ev.timestamp_ist || ev.date)}</div>
       </div>
     </div>
 
@@ -1968,10 +2263,10 @@ function openTradeReceiptModal(eventId) {
       <div class="bg-slate-900/70 border border-cyan-900/50 p-3 rounded-xl space-y-1.5">
         <div class="flex items-center justify-between text-cyan-400 font-bold border-b border-slate-800 pb-1">
           <span>LEG 1: DELTA EXCHANGE INDIA</span>
-          <span class="px-1.5 py-0.2 rounded text-[10px] ${legD.side === 'LONG' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-red-500/20 text-red-400'}">${legD.side || 'LONG'}</span>
+          <span class="px-1.5 py-0.2 rounded text-[10px] ${legD.side === 'LONG' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-red-500/20 text-red-400'}">${escapeHtml(legD.side || 'LONG')}</span>
         </div>
         <div class="flex justify-between text-slate-300">
-          <span>Symbol:</span> <span class="font-bold text-white">${legD.symbol || '-'}</span>
+          <span>Symbol:</span> <span class="font-bold text-white">${escapeHtml(legD.symbol || '-')}</span>
         </div>
         <div class="flex justify-between text-slate-300">
           <span>Entry Price:</span> <span>$${formatPrice(legD.entry_price || 0)}</span>
@@ -1980,7 +2275,7 @@ function openTradeReceiptModal(eventId) {
           <span>Margin Allocated:</span> <span>₹${(legD.margin_inr || (ev.capital_inr ? ev.capital_inr / 2 : 0)).toLocaleString()}</span>
         </div>
         <div class="flex justify-between text-slate-400 text-[10px]">
-          <span>Order ID:</span> <span class="text-slate-500 font-mono">${legD.order_id || 'SIM-DEL-' + ev.position_id}</span>
+          <span>Order ID:</span> <span class="text-slate-500 font-mono">${escapeHtml(legD.order_id || 'SIM-DEL-' + ev.position_id)}</span>
         </div>
       </div>
 
@@ -1988,10 +2283,10 @@ function openTradeReceiptModal(eventId) {
       <div class="bg-slate-900/70 border border-purple-900/50 p-3 rounded-xl space-y-1.5">
         <div class="flex items-center justify-between text-purple-400 font-bold border-b border-slate-800 pb-1">
           <span>LEG 2: COINDCX FUTURES</span>
-          <span class="px-1.5 py-0.2 rounded text-[10px] ${legC.side === 'LONG' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-red-500/20 text-red-400'}">${legC.side || 'SHORT'}</span>
+          <span class="px-1.5 py-0.2 rounded text-[10px] ${legC.side === 'LONG' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-red-500/20 text-red-400'}">${escapeHtml(legC.side || 'SHORT')}</span>
         </div>
         <div class="flex justify-between text-slate-300">
-          <span>Symbol:</span> <span class="font-bold text-white">${legC.symbol || '-'}</span>
+          <span>Symbol:</span> <span class="font-bold text-white">${escapeHtml(legC.symbol || '-')}</span>
         </div>
         <div class="flex justify-between text-slate-300">
           <span>Entry Price:</span> <span>$${formatPrice(legC.entry_price || 0)}</span>
@@ -2000,7 +2295,7 @@ function openTradeReceiptModal(eventId) {
           <span>Margin Allocated:</span> <span>₹${(legC.margin_inr || (ev.capital_inr ? ev.capital_inr / 2 : 0)).toLocaleString()}</span>
         </div>
         <div class="flex justify-between text-slate-400 text-[10px]">
-          <span>Order ID:</span> <span class="text-slate-500 font-mono">${legC.order_id || 'SIM-CDCX-' + ev.position_id}</span>
+          <span>Order ID:</span> <span class="text-slate-500 font-mono">${escapeHtml(legC.order_id || 'SIM-CDCX-' + ev.position_id)}</span>
         </div>
       </div>
     </div>
@@ -2009,7 +2304,7 @@ function openTradeReceiptModal(eventId) {
     <div class="bg-black/50 border border-slate-800 p-3.5 rounded-xl space-y-2 text-xs">
       <div class="flex justify-between text-slate-300 pb-1 border-b border-slate-800">
         <span>Capital Deployed & Leverage:</span>
-        <span class="font-bold text-white">₹${(ev.capital_inr || 0).toLocaleString()} (${ev.leverage || 2}x Leverage)</span>
+        <span class="font-bold text-white">₹${(ev.capital_inr || 0).toLocaleString()} (${escapeHtml(ev.leverage || 2)}x Leverage)</span>
       </div>
       <div class="flex justify-between text-slate-300">
         <span>8-Hour Funding Rate Spread:</span>
@@ -2035,7 +2330,7 @@ function openTradeReceiptModal(eventId) {
     <!-- Audit Note -->
     <div class="text-[11px] text-slate-400 bg-slate-900/40 p-2.5 rounded-lg border border-slate-800/80">
       <i class="fa-solid fa-circle-info text-blue-400 mr-1"></i>
-      ${ev.notes || 'Delta-neutral funding arbitrage transaction verified.'}
+      ${escapeHtml(ev.notes || 'Delta-neutral funding arbitrage transaction verified.')}
     </div>
   `;
 
