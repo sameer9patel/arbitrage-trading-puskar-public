@@ -89,10 +89,18 @@ bot = AutoBot(
 
 def require_api_auth(request: Request) -> None:
     """Protect sensitive and mutating endpoints with X-API-Token or Bearer auth."""
+    x_tokens = request.headers.getlist("x-api-token")
+    auth_headers = request.headers.getlist("authorization")
+    if len(x_tokens) > 1 or len(auth_headers) > 1:
+        raise HTTPException(
+            status_code=401,
+            detail="Duplicate authentication headers are not permitted.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     ok, status_code, message = verify_api_tokens(
         expected_token=os.environ.get("PUSHKAR_API_TOKEN"),
-        x_api_token=request.headers.get("X-API-Token"),
-        authorization=request.headers.get("Authorization"),
+        x_api_token=x_tokens[0] if x_tokens else None,
+        authorization=auth_headers[0] if auth_headers else None,
     )
     if not ok:
         headers = {"WWW-Authenticate": "Bearer"} if status_code == 401 else None
@@ -529,10 +537,6 @@ def get_system_status():
         "status_label": "LIVE TRADING — REAL MONEY" if is_live else "PAPER TRADING — SIMULATION ONLY",
         "delta_india_connected": delta_health["connected"],
         "coindcx_connected": cdcx_health["connected"],
-        "api_keys_configured": {
-            "delta_india": bool(delta_client.api_key and delta_client.api_secret),
-            "coindcx": bool(coindcx_client.api_key and coindcx_client.api_secret)
-        }
     }
 
 @app.get("/api/scanner/countdown")

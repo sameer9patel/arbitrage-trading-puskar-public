@@ -7,6 +7,8 @@ import urllib.error
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Any
 
+from .security import is_paper_only
+
 class DeltaClient:
     """
     Client for Delta Exchange India (api.india.delta.exchange).
@@ -238,7 +240,7 @@ class DeltaClient:
 
     def place_order(self, product_id: int, size: int, side: str, order_type: str = "limit_order", limit_price: Optional[float] = None) -> Dict[str, Any]:
         """Place order on Delta Exchange India (blocked when paper_only is enabled)."""
-        if self.paper_only:
+        if self.paper_only or is_paper_only():
             raise PermissionError("Server-side PAPER-only lock: live Delta Exchange order placement is disabled.")
         if not (self.api_key and self.api_secret):
             return {"success": False, "message": "Delta API credentials missing. Paper trading only."}

@@ -47,7 +47,7 @@ class _AsgiTestClient:
     def __init__(self, app):
         self.app = app
 
-    def request(self, method: str, url: str, headers=None, json_body=None, **kwargs):
+    def request(self, method: str, url: str, headers=None, json_body=None, raw_headers=None, **kwargs):
         if "json" in kwargs and json_body is None:
             json_body = kwargs["json"]
         parsed = urlsplit(url)
@@ -55,6 +55,9 @@ class _AsgiTestClient:
         req_headers = [(b"host", b"testserver")]
         if headers:
             for k, v in headers.items():
+                req_headers.append((k.lower().encode("latin-1"), str(v).encode("latin-1")))
+        if raw_headers:
+            for k, v in raw_headers:
                 req_headers.append((k.lower().encode("latin-1"), str(v).encode("latin-1")))
         if json_body is not None:
             body = json.dumps(json_body).encode("utf-8")
@@ -639,3 +642,44 @@ class TestPhase21FrontendAndCaddyCompat:
         assert bdata["config"]["enabled"] is False
         assert bdata["config"]["live_mode"] is False
         assert bdata["paper_only_lock"] is True
+
+    def test_duplicate_auth_headers_rejected(self, client, monkeypatch):
+        monkeypatch.setenv("PUSHKAR_API_TOKEN", TEST_TOKEN)
+        r_dup_x = client.request(
+            "GET",
+            "/api/config",
+            raw_headers=[("X-API-Token", TEST_TOKEN), ("X-API-Token", "evil")],
+        )
+        assert r_dup_x.status_code == 401
+
+        r_dup_auth = client.request(
+            "GET",
+            "/api/config",
+            raw_headers=[("Authorization", f"Bearer {TEST_TOKEN}"), ("Authorization", "Bearer evil")],
+        )
+        assert r_dup_auth.status_code == 401
+
+    def test_global_paper_only_blocks_even_explicit_false_client(self):
+        delta = DeltaClient(api_key="k", api_secret="s", paper_only=False)
+        cdcx = CoinDCXClient(api_key="k", api_secret="s", paper_only=False)
+        with pytest.raises(PermissionError, match="PAPER-only lock"):
+            delta.place_order(product_id=1, size=1, side="buy", limit_price=100.0)
+        with pytest.raises(PermissionError, match="PAPER-only lock"):
+            cdcx.place_order(pair="B-BTC_USDT", side="sell", order_type="limit_order", price=100.0, total_quantity=1.0)
+
+    def test_public_status_hides_api_keys_configured(self, client):
+        with patch.object(server.delta_client, "check_health", return_value={"connected": False}), patch.object(
+            server.coindcx_client, "check_health", return_value={"connected": False}
+        ):
+            res = client.get("/api/status")
+            assert res.status_code == 200
+            assert "api_keys_configured" not in res.json()
+
+    def test_frontend_defines_and_uses_escape_html(self):
+        from pathlib import Path
+
+        app_js = Path("frontend/app.js").read_text(encoding="utf-8")
+        assert "function escapeHtml(" in app_js
+        assert "escapeHtml(l.message)" in app_js
+        assert "escapeHtml(c.name)" in app_js
+        assert "escapeHtml(statusText)" in app_js

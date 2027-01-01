@@ -52,6 +52,15 @@ function formatApiError(payload, status) {
   return `Request failed (HTTP ${status}).`;
 }
 
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 function updateAuthHeaderIndicator() {
   const btn = document.getElementById("headerAuthBtn");
   const icon = document.getElementById("headerAuthIcon");
@@ -978,9 +987,9 @@ function renderBotLogs(logs) {
 
     return `
       <div class="flex items-start space-x-2 py-0.5 border-b border-slate-900">
-        <span class="text-slate-500 whitespace-nowrap text-[10px]">[${l.time}]</span>
-        <span class="px-1 py-0.2 rounded text-[9px] font-bold uppercase tracking-wider ${badgeClass}">${l.level}</span>
-        <span class="${colorClass} flex-1 break-words">${l.message}</span>
+        <span class="text-slate-500 whitespace-nowrap text-[10px]">[${escapeHtml(l.time)}]</span>
+        <span class="px-1 py-0.2 rounded text-[9px] font-bold uppercase tracking-wider ${badgeClass}">${escapeHtml(l.level)}</span>
+        <span class="${colorClass} flex-1 break-words">${escapeHtml(l.message)}</span>
       </div>
     `;
   }).join("");
@@ -1286,8 +1295,8 @@ function renderBrokerPill(el, label, info) {
     el.className = "px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-red-500/15 text-red-400 border border-red-500/40 flex items-center hover:bg-red-500/25 transition cursor-pointer";
     el.innerHTML = `
       <span class="w-2 h-2 rounded-full bg-red-400 mr-1.5"></span>
-      <span class="hidden sm:inline font-sans">${label}:</span>
-      <span class="text-white font-bold font-mono ml-1">${statusText}</span>
+      <span class="hidden sm:inline font-sans">${escapeHtml(label)}:</span>
+      <span class="text-white font-bold font-mono ml-1">${escapeHtml(statusText)}</span>
     `;
     return;
   }
@@ -1301,8 +1310,8 @@ function renderBrokerPill(el, label, info) {
   el.className = `px-2.5 py-1.5 rounded-xl text-xs font-semibold ${colorClasses} border flex items-center transition cursor-pointer`;
   el.innerHTML = `
     <span class="w-2 h-2 rounded-full ${dotClass} mr-1.5"></span>
-    <span class="hidden sm:inline font-sans">${label}:</span>
-    <span class="text-white font-bold font-mono ml-1">${statusText}${latency}</span>
+    <span class="hidden sm:inline font-sans">${escapeHtml(label)}:</span>
+    <span class="text-white font-bold font-mono ml-1">${escapeHtml(statusText)}${escapeHtml(latency)}</span>
   `;
 }
 
@@ -1591,7 +1600,7 @@ async function renderPreLiveChecks() {
       }
       if (errorAlert && errorItems) {
         errorAlert.classList.remove("hidden");
-        errorItems.innerHTML = data.failed_checks.map(c => `<li><strong>${c.name}</strong>: ${c.message || c.details || ""}</li>`).join("");
+        errorItems.innerHTML = data.failed_checks.map(c => `<li><strong>${escapeHtml(c.name)}</strong>: ${escapeHtml(c.message || c.details || "")}</li>`).join("");
       }
     }
 
@@ -1600,7 +1609,7 @@ async function renderPreLiveChecks() {
         <div class="flex items-center justify-between p-1.5 rounded bg-black/40 border ${c.passed ? 'border-emerald-950/60 text-slate-300' : 'border-red-900/60 text-red-300'}">
           <div class="flex items-center space-x-1.5 truncate">
             <i class="fa-solid ${c.passed ? 'fa-check text-emerald-400' : 'fa-xmark text-red-400'} text-xs"></i>
-            <span class="truncate">${c.name}</span>
+            <span class="truncate">${escapeHtml(c.name)}</span>
           </div>
           <span class="text-[10px] px-1.5 py-0.2 rounded font-mono ${c.passed ? 'bg-emerald-500/10 text-emerald-400' : 'bg-red-500/20 text-red-400'}">
             ${c.passed ? 'PASSED' : 'BLOCKED'}
@@ -1762,13 +1771,13 @@ async function renderFullSafetyModal() {
               <span class="w-5 h-5 rounded-full flex items-center justify-center mr-2 text-xs ${c.passed ? 'bg-emerald-500/20 text-emerald-400' : 'bg-red-500/20 text-red-400'}">
                 ${c.passed ? '✓' : '✕'}
               </span>
-              ${i + 1}. ${c.name}
+              ${i + 1}. ${escapeHtml(c.name)}
             </div>
             <span class="text-[10px] px-2 py-0.5 rounded font-mono ${c.passed ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/30' : 'bg-red-500/20 text-red-400 border border-red-500/40'}">
               ${c.passed ? 'PASSED' : 'BLOCKED'}
             </span>
           </div>
-          <p class="text-[11px] text-slate-400 pl-7 font-sans">${c.details}</p>
+          <p class="text-[11px] text-slate-400 pl-7 font-sans">${escapeHtml(c.message || c.details || "")}</p>
           ${extraAction}
         </div>
       `;

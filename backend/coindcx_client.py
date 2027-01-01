@@ -7,6 +7,8 @@ import urllib.error
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Any
 
+from .security import is_paper_only
+
 class CoinDCXClient:
     """
     Client for CoinDCX Futures & Derivatives API.
@@ -157,7 +159,7 @@ class CoinDCXClient:
 
     def place_order(self, pair: str, side: str, order_type: str, price: float, total_quantity: float, leverage: int = 1) -> Dict[str, Any]:
         """Place order on CoinDCX Futures (blocked when paper_only is enabled)."""
-        if self.paper_only:
+        if self.paper_only or is_paper_only():
             raise PermissionError("Server-side PAPER-only lock: live CoinDCX order placement is disabled.")
         if not (self.api_key and self.api_secret):
             return {"success": False, "message": "CoinDCX API credentials missing. Paper trading only."}
