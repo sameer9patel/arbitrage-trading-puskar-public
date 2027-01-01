@@ -1,3 +1,5 @@
+import logging
+import math
 import time
 import os
 import json
@@ -5,24 +7,35 @@ import threading
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Any, Optional
 
+from .security import atomic_write_json
+
+logger = logging.getLogger(__name__)
+
 IST = timezone(timedelta(hours=5, minutes=30))
 DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data")
 BOT_CONFIG_FILE = os.path.join(DATA_DIR, "bot_config.json")
 BOT_LOGS_FILE = os.path.join(DATA_DIR, "bot_logs.json")
+
+_VALID_ENTRY_TIMINGS = ("window_only", "immediate")
 
 class AutoBot:
     """
     Automated Arbitrage Trading Bot.
     Scans for optimal funding rate spreads between Delta Exchange India and CoinDCX,
     and executes delta-neutral market-hedged trades automatically according to risk rules.
+    Defaults strictly to OFF and PAPER-only on every startup.
     """
-    def __init__(self, scanner, executor, portfolio, trading_mode_manager=None):
+    def __init__(self, scanner, executor, portfolio, trading_mode_manager=None, risk_manager=None, config_file: Optional[str] = None, logs_file: Optional[str] = None):
         self.scanner = scanner
         self.executor = executor
         self.portfolio = portfolio
         self.trading_mode_manager = trading_mode_manager
+        self.risk_manager = risk_manager or getattr(executor, "risk_manager", None)
+        self.config_file = config_file or BOT_CONFIG_FILE
+        self.logs_file = logs_file or BOT_LOGS_FILE
 
-        os.makedirs(DATA_DIR, exist_ok=True)
+        os.makedirs(os.path.dirname(self.config_file), exist_ok=True)
+        os.makedirs(os.path.dirname(self.logs_file), exist_ok=True)
         self.config = self._load_config()
         self.logs: List[Dict[str, Any]] = self._load_logs()
 
@@ -33,7 +46,7 @@ class AutoBot:
             "total_trades_opened": 0,
             "total_funding_captured_inr": 0.0,
             "last_scan_time": None,
-            "last_action": "Bot initialized"
+            "last_action": "Bot initialized (OFF by default)"
         }
 
     def set_trading_mode_manager(self, manager):
@@ -49,28 +62,37 @@ class AutoBot:
             "only_top_coins": False,          # Restrict to major coins only
             "entry_timing": "window_only",    # "window_only" (15-30m before snapshot) or "immediate"
             "auto_close_after_cycles": 1,     # Close after N cycles, or 0 to hold
-            "live_mode": False                # True for real exchange orders, False for paper
+            "live_mode": False                # Always locked False in PAPER-only mode
         }
-        if os.path.exists(BOT_CONFIG_FILE):
+        if os.path.exists(self.config_file):
             try:
-                with open(BOT_CONFIG_FILE, "r", encoding="utf-8") as f:
+                with open(self.config_file, "r", encoding="utf-8") as f:
                     saved = json.load(f)
-                    default_config.update(saved)
-            except Exception:
-                pass
+                    if isinstance(saved, dict):
+                        for k in default_config:
+                            if k in saved:
+                                default_config[k] = saved[k]
+            except Exception as e:
+                logger.warning("Failed to load bot config: %s", e)
+        # Safety invariants: ALWAYS boot OFF and PAPER-only
+        default_config["enabled"] = False
+        default_config["live_mode"] = False
         return default_config
 
     def _save_config(self):
-        with open(BOT_CONFIG_FILE, "w", encoding="utf-8") as f:
-            json.dump(self.config, f, indent=2)
+        try:
+            atomic_write_json(self.config_file, self.config, indent=2)
+        except Exception as e:
+            logger.warning("Failed to save bot config: %s", e)
 
     def _load_logs(self) -> List[Dict[str, Any]]:
-        if os.path.exists(BOT_LOGS_FILE):
+        if os.path.exists(self.logs_file):
             try:
-                with open(BOT_LOGS_FILE, "r", encoding="utf-8") as f:
-                    return json.load(f)[-100:]
-            except Exception:
-                pass
+                with open(self.logs_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    return data[-100:] if isinstance(data, list) else []
+            except Exception as e:
+                logger.warning("Failed to load bot logs: %s", e)
         return []
 
     def _log(self, level: str, message: str, details: Optional[Dict[str, Any]] = None):
@@ -86,31 +108,79 @@ class AutoBot:
             if len(self.logs) > 200:
                 self.logs = self.logs[-200:]
             try:
-                with open(BOT_LOGS_FILE, "w", encoding="utf-8") as f:
-                    json.dump(self.logs, f, indent=2)
-            except Exception:
-                pass
+                atomic_write_json(self.logs_file, self.logs, indent=2)
+            except Exception as e:
+                logger.warning("Failed to save bot logs: %s", e)
             self.stats["last_action"] = message
+
+    def _is_risk_halted(self) -> Optional[str]:
+        if not self.risk_manager:
+            return None
+        cb = self.risk_manager.check_circuit_breaker()
+        if cb.get("emergency_halt"):
+            return "Emergency Trading Halt is active."
+        if cb.get("circuit_breaker_triggered"):
+            return f"Circuit breaker active: {cb.get('circuit_breaker_reason')}"
+        return None
 
     def update_config(self, new_settings: Dict[str, Any]) -> Dict[str, Any]:
         with self.lock:
+            if new_settings.get("live_mode") is True:
+                raise ValueError("Server-side PAPER-only lock: AutoBot live_mode cannot be enabled.")
+
+            if "leverage" in new_settings:
+                lev = new_settings["leverage"]
+                if isinstance(lev, bool) or not isinstance(lev, int) or lev < 1 or lev > 2:
+                    raise ValueError("Bot leverage must be an integer between 1 and 2.")
+            if "min_spread_pct" in new_settings:
+                sp = new_settings["min_spread_pct"]
+                if isinstance(sp, bool) or not isinstance(sp, (int, float)) or not math.isfinite(sp) or sp < 0:
+                    raise ValueError("min_spread_pct must be a non-negative finite number.")
+            if "capital_per_trade_inr" in new_settings:
+                cap = new_settings["capital_per_trade_inr"]
+                if isinstance(cap, bool) or not isinstance(cap, (int, float)) or not math.isfinite(cap) or cap < 1000.0:
+                    raise ValueError("capital_per_trade_inr must be a finite number >= 1000.")
+            if "max_open_positions" in new_settings:
+                mp = new_settings["max_open_positions"]
+                if isinstance(mp, bool) or not isinstance(mp, int) or mp < 1 or mp > 10:
+                    raise ValueError("max_open_positions must be an integer between 1 and 10.")
+            if "auto_close_after_cycles" in new_settings:
+                ac = new_settings["auto_close_after_cycles"]
+                if isinstance(ac, bool) or not isinstance(ac, int) or ac < 0:
+                    raise ValueError("auto_close_after_cycles must be a non-negative integer.")
+            if "entry_timing" in new_settings and new_settings["entry_timing"] not in _VALID_ENTRY_TIMINGS:
+                raise ValueError(f"entry_timing must be one of {_VALID_ENTRY_TIMINGS}.")
+
             for k, v in new_settings.items():
+                if k == "enabled":
+                    # Use start()/stop() to control running state
+                    continue
                 if k in self.config:
                     self.config[k] = v
+            self.config["live_mode"] = False
             self._save_config()
             self._log("INFO", f"Bot configuration updated: {list(new_settings.keys())}")
         return self.config
 
-    def start(self):
+    def start(self) -> bool:
         with self.lock:
+            halt_reason = self._is_risk_halted()
+            if halt_reason:
+                self.running = False
+                self.config["enabled"] = False
+                self._save_config()
+                self._log("WARNING", f"Auto-Bot refused to start: {halt_reason}")
+                return False
             if self.running:
-                return
+                return True
             self.running = True
             self.config["enabled"] = True
+            self.config["live_mode"] = False
             self._save_config()
-            self._log("SUCCESS", "Auto-Bot started! Scanning markets in real-time...")
+            self._log("SUCCESS", "Auto-Bot started in PAPER mode! Scanning markets in real-time...")
             self.thread = threading.Thread(target=self._run_bot_loop, daemon=True)
             self.thread.start()
+            return True
 
     def stop(self):
         with self.lock:
@@ -127,7 +197,8 @@ class AutoBot:
                 "running": self.running,
                 "current_mode": system_mode,
                 "is_live": (system_mode == "LIVE"),
-                "config": self.config,
+                "paper_only_lock": True,
+                "config": dict(self.config),
                 "stats": {
                     **self.stats,
                     "active_positions_count": len(open_pos),
@@ -149,10 +220,15 @@ class AutoBot:
         now_str = datetime.now(IST).strftime("%H:%M:%S")
         self.stats["last_scan_time"] = now_str
 
+        # 0. Stop opening trades if circuit breaker or emergency halt is active
+        halt_reason = self._is_risk_halted()
+        if halt_reason:
+            self._log("WARNING", f"Auto-Bot paused trading cycle: {halt_reason}")
+            return
+
         # 1. Check countdown & timing window
         countdown = self.scanner.get_funding_countdown()
         is_window = countdown["is_entry_window"]
-        secs_left = countdown["seconds_remaining"]
 
         # If timing setting is "window_only", only open trades 5-30m before payout snapshot
         if self.config.get("entry_timing") == "window_only" and not is_window:
@@ -201,12 +277,11 @@ class AutoBot:
         if not best_candidate:
             best_candidate = candidates[0]
 
-        # 5. Execute Auto-Trade
+        # 5. Execute Auto-Trade (strictly PAPER-only)
         asset = best_candidate["asset"]
         leverage = int(self.config.get("leverage", 2))
         
-        system_mode = self.trading_mode_manager.get_current_mode() if self.trading_mode_manager else "PAPER"
-        mode_tag = "[LIVE]" if system_mode == "LIVE" else "[PAPER]"
+        mode_tag = "[PAPER]"
 
         self._log("ACTION", f"{mode_tag} Auto-Executing trade for {asset}: {best_candidate['action']} | Spread: {best_candidate['spread_8h_pct']:.2f}% | Margin: ₹{capital:,.0f}")
 
@@ -215,12 +290,12 @@ class AutoBot:
             capital_inr=capital,
             leverage=leverage,
             opportunity=best_candidate,
-            live_override=(system_mode == "LIVE")
+            live_override=False
         )
 
         if res.get("success"):
             self.stats["total_trades_opened"] += 1
-            self._log("SUCCESS", f"{mode_tag} Hedged position opened for {asset} successfully! Delta leg & CoinDCX leg hedged 1:1.", {"asset": asset, "spread": best_candidate["spread_8h_pct"], "mode": system_mode})
+            self._log("SUCCESS", f"{mode_tag} Hedged position opened for {asset} successfully! Delta leg & CoinDCX leg hedged 1:1.", {"asset": asset, "spread": best_candidate["spread_8h_pct"], "mode": "PAPER"})
         else:
             self._log("WARNING", f"{mode_tag} Auto-trade failed for {asset}: {res.get('message')}")
 

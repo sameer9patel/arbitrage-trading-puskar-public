@@ -4,6 +4,7 @@ import hmac
 import hashlib
 import urllib.request
 import urllib.error
+from datetime import datetime, timezone
 from typing import Dict, List, Optional, Any
 
 class CoinDCXClient:
@@ -14,12 +15,15 @@ class CoinDCXClient:
     BASE_URL = "https://api.coindcx.com"
     PUBLIC_URL = "https://public.coindcx.com"
 
-    def __init__(self, api_key: Optional[str] = None, api_secret: Optional[str] = None):
+    def __init__(self, api_key: Optional[str] = None, api_secret: Optional[str] = None, paper_only: bool = True):
         self.api_key = api_key
         self.api_secret = api_secret
+        self.paper_only = paper_only
         self.cache_time = 0
         self.cached_prices: Dict[str, Any] = {}
         self.cache_duration_sec = 4.0
+        self.health_cache_time = 0.0
+        self.cached_health: Optional[Dict[str, Any]] = None
 
     def _generate_signature(self, body_str: str) -> str:
         if not self.api_secret:
@@ -114,8 +118,47 @@ class CoinDCXClient:
             }
         return perps
 
+    def check_health(self, force_refresh: bool = False, max_age_sec: float = 15.0) -> Dict[str, Any]:
+        """Probe CoinDCX public API health directly (no stale cache fallback) and measure latency."""
+        now = time.monotonic()
+        if not force_refresh and self.cached_health is not None and (now - self.health_cache_time < max_age_sec):
+            return dict(self.cached_health)
+
+        auth_configured = bool(self.api_key and self.api_secret)
+        started = time.perf_counter()
+        checked_at = datetime.now(timezone.utc).isoformat()
+        url = f"{self.PUBLIC_URL}/market_data/v3/current_prices/futures/rt"
+        try:
+            res = self._request(url)
+            latency_ms = int(round((time.perf_counter() - started) * 1000))
+            ok = isinstance(res, dict) and isinstance(res.get("prices"), dict)
+            result = {
+                "connected": ok,
+                "feed_status": "CONNECTED" if ok else "DISCONNECTED",
+                "broker_status": ("CONNECTED" if auth_configured else "PUBLIC_ONLY") if ok else "DISCONNECTED",
+                "auth_configured": auth_configured,
+                "latency_ms": latency_ms if ok else None,
+                "error": None if ok else "Unexpected response from CoinDCX API",
+                "checked_at": checked_at,
+            }
+        except Exception as e:
+            result = {
+                "connected": False,
+                "feed_status": "DISCONNECTED",
+                "broker_status": "DISCONNECTED",
+                "auth_configured": auth_configured,
+                "latency_ms": None,
+                "error": str(e),
+                "checked_at": checked_at,
+            }
+        self.cached_health = result
+        self.health_cache_time = now
+        return dict(result)
+
     def place_order(self, pair: str, side: str, order_type: str, price: float, total_quantity: float, leverage: int = 1) -> Dict[str, Any]:
-        """Place order on CoinDCX Futures (Live)."""
+        """Place order on CoinDCX Futures (blocked when paper_only is enabled)."""
+        if self.paper_only:
+            raise PermissionError("Server-side PAPER-only lock: live CoinDCX order placement is disabled.")
         if not (self.api_key and self.api_secret):
             return {"success": False, "message": "CoinDCX API credentials missing. Paper trading only."}
         

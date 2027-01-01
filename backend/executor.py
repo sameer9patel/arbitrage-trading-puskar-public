@@ -18,19 +18,23 @@ class ExecutionEngine:
         delta_client: DeltaClient,
         coindcx_client: CoinDCXClient,
         risk_manager: Optional[RiskManager] = None,
-        trading_mode_manager = None
+        trading_mode_manager = None,
+        paper_only: bool = True
     ):
         self.portfolio = portfolio
         self.delta_client = delta_client
         self.coindcx_client = coindcx_client
-        self.risk_manager = risk_manager or RiskManager()
+        self.risk_manager = risk_manager or RiskManager(paper_only=paper_only)
         self.trading_mode_manager = trading_mode_manager
+        self.paper_only = bool(paper_only)
 
     def set_trading_mode_manager(self, manager):
         self.trading_mode_manager = manager
 
     @property
     def live_mode_enabled(self) -> bool:
+        if self.paper_only:
+            return False
         if self.trading_mode_manager:
             return self.trading_mode_manager.is_live()
         return False
@@ -38,11 +42,13 @@ class ExecutionEngine:
     def get_effective_mode(self, live_override: bool = False) -> str:
         """
         Determines effective trading mode.
-        If TradingModeManager is registered, its centralized mode is the single source of truth.
+        Hard PAPER-only lock overrides everything when enabled.
         """
+        if self.paper_only:
+            return "PAPER"
         if self.trading_mode_manager:
             return self.trading_mode_manager.get_current_mode()
-        return "LIVE" if live_override else "PAPER"
+        return "PAPER"
 
     def execute_arbitrage(
         self,
@@ -59,13 +65,21 @@ class ExecutionEngine:
         - NEVER contacts live exchanges for order submission.
         - Records simulated paper trade in portfolio.
         
-        IN LIVE MODE:
+        IN LIVE MODE (disabled under Phase 2 PAPER-only lock):
         - Validates all risk management rules (limits, circuit breaker, deduplication).
         - Places real limit orders on Delta Exchange India & CoinDCX Futures.
         - Provides emergency rollback if one leg fails.
         """
+        if live_override and (self.paper_only or not self.live_mode_enabled):
+            return {
+                "success": False,
+                "mode": "PAPER",
+                "error_code": "PAPER_ONLY_LOCK",
+                "message": "Server-side PAPER-only lock: live order execution is disabled."
+            }
+
         effective_mode = self.get_effective_mode(live_override=live_override)
-        is_live = (effective_mode == "LIVE")
+        is_live = (effective_mode == "LIVE") and not self.paper_only
 
         # 1. Open positions count check
         open_pos = [p for p in self.portfolio.data.get("positions", []) if p.get("status") == "OPEN"]
@@ -140,6 +154,14 @@ class ExecutionEngine:
         Executes real exchange orders on Delta Exchange India and CoinDCX.
         Includes two-leg verification and emergency recovery.
         """
+        if self.paper_only or not self.live_mode_enabled:
+            return {
+                "success": False,
+                "mode": "PAPER",
+                "error_code": "PAPER_ONLY_LOCK",
+                "message": "Server-side PAPER-only lock: live trade execution is disabled."
+            }
+
         # Safety Check: Verify API Keys
         has_delta = bool(self.delta_client.api_key and self.delta_client.api_secret)
         has_cdcx = bool(self.coindcx_client.api_key and self.coindcx_client.api_secret)
