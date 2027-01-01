@@ -1,11 +1,12 @@
+import asyncio
 import json
 import math
 import os
 import stat
 from unittest.mock import MagicMock, patch
+from urllib.parse import urlsplit
 
 import pytest
-from fastapi.testclient import TestClient
 
 import server
 from backend.bot import AutoBot
@@ -26,9 +27,91 @@ from backend.trading_mode import CONFIRMATION_PHRASE
 TEST_TOKEN = "phase2-test-token-very-secret"
 
 
+class _AsgiResponse:
+    def __init__(self, status_code: int, raw_headers, body: bytes):
+        self.status_code = status_code
+        self.headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in raw_headers}
+        self._body = body
+
+    @property
+    def text(self) -> str:
+        return self._body.decode("utf-8", errors="replace")
+
+    def json(self):
+        return json.loads(self._body.decode("utf-8"))
+
+
+class _AsgiTestClient:
+    """Zero-dependency ASGI client running the full FastAPI/Starlette middleware stack."""
+
+    def __init__(self, app):
+        self.app = app
+
+    def request(self, method: str, url: str, headers=None, json_body=None, **kwargs):
+        if "json" in kwargs and json_body is None:
+            json_body = kwargs["json"]
+        parsed = urlsplit(url)
+        body = b""
+        req_headers = [(b"host", b"testserver")]
+        if headers:
+            for k, v in headers.items():
+                req_headers.append((k.lower().encode("latin-1"), str(v).encode("latin-1")))
+        if json_body is not None:
+            body = json.dumps(json_body).encode("utf-8")
+            if not any(k == b"content-type" for k, _ in req_headers):
+                req_headers.append((b"content-type", b"application/json"))
+            req_headers.append((b"content-length", str(len(body)).encode("ascii")))
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": method.upper(),
+            "scheme": "http",
+            "path": parsed.path or "/",
+            "raw_path": (parsed.path or "/").encode("latin-1"),
+            "query_string": parsed.query.encode("latin-1"),
+            "headers": req_headers,
+            "client": ("127.0.0.1", 12345),
+            "server": ("testserver", 80),
+        }
+
+        sent = False
+        status_code = 500
+        resp_headers = []
+        resp_chunks = []
+
+        async def receive():
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            nonlocal status_code, resp_headers
+            if message["type"] == "http.response.start":
+                status_code = message["status"]
+                resp_headers = message.get("headers", [])
+            elif message["type"] == "http.response.body":
+                resp_chunks.append(message.get("body", b""))
+
+        asyncio.run(self.app(scope, receive, send))
+        return _AsgiResponse(status_code, resp_headers, b"".join(resp_chunks))
+
+    def get(self, url: str, headers=None):
+        return self.request("GET", url, headers=headers)
+
+    def post(self, url: str, headers=None, json=None):
+        return self.request("POST", url, headers=headers, json_body=json)
+
+    def options(self, url: str, headers=None):
+        return self.request("OPTIONS", url, headers=headers)
+
+
 @pytest.fixture
 def client():
-    return TestClient(server.app)
+    return _AsgiTestClient(server.app)
 
 
 @pytest.fixture
