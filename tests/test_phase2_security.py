@@ -676,10 +676,29 @@ class TestPhase21FrontendAndCaddyCompat:
             assert "api_keys_configured" not in res.json()
 
     def test_frontend_defines_and_uses_escape_html(self):
+        import re
         from pathlib import Path
 
         app_js = Path("frontend/app.js").read_text(encoding="utf-8")
         assert "function escapeHtml(" in app_js
+        # Previously hardened templates
         assert "escapeHtml(l.message)" in app_js
         assert "escapeHtml(c.name)" in app_js
         assert "escapeHtml(statusText)" in app_js
+        # All 6 remaining templates: opportunities, open positions, sample opps, journal, ledger, receipt
+        assert "allowedSafetyColors" in app_js
+        assert "escapeHtml(o.safety_rating)" in app_js
+        assert "escapeHtml(o.asset)" in app_js
+        assert "escapeHtml(o.delta_symbol)" in app_js
+        assert "escapeHtml(p.asset)" in app_js
+        assert "escapeHtml(p.entry_time)" in app_js
+        assert "escapeHtml(day.journal_note" in app_js
+        assert "escapeHtml(ev.asset || 'N/A')" in app_js
+        assert "escapeHtml(e.asset)" in app_js
+        assert "escapeHtml(ev.notes" in app_js
+        # No unsafe inline onclick="fn('${...}')" interpolations
+        assert re.search(r"onclick=\"[A-Za-z0-9_]+\('\$\{", app_js) is None
+        assert "data-asset=\"${escapeHtml(o.asset)}\"" in app_js
+        assert "data-position-id=\"${escapeHtml(p.id)}\"" in app_js
+        assert "data-date=\"${escapeHtml(day.date)}\"" in app_js
+        assert "data-event-id=\"${escapeHtml(e.event_id)}\"" in app_js

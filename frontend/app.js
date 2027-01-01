@@ -442,7 +442,9 @@ function renderOpportunitiesTable() {
           <i class="fa-solid fa-arrow-down mr-1 text-[9px]"></i> SHORT Delta + LONG CDCX
         </span>`;
 
-    const safetyBadge = `<span class="px-2 py-0.5 rounded text-[10px] font-semibold bg-${o.safety_color}-500/10 text-${o.safety_color}-400 border border-${o.safety_color}-500/20">${o.safety_rating}</span>`;
+    const allowedSafetyColors = { emerald: "emerald", blue: "blue", amber: "amber", slate: "slate", red: "red" };
+    const safeColor = allowedSafetyColors[o.safety_color] || "slate";
+    const safetyBadge = `<span class="px-2 py-0.5 rounded text-[10px] font-semibold bg-${safeColor}-500/10 text-${safeColor}-400 border border-${safeColor}-500/20">${escapeHtml(o.safety_rating)}</span>`;
 
     const topCoinBadge = o.is_major
       ? `<span class="ml-1.5 px-1.5 py-0.2 rounded text-[9px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40 tracking-wider">⭐ TOP COIN</span>`
@@ -456,9 +458,9 @@ function renderOpportunitiesTable() {
       <tr class="hover:bg-slate-800/40 transition group">
         <td class="py-3 px-4 font-sans">
           <div class="font-bold text-white text-sm flex items-center flex-wrap">
-            ${o.asset}
+            ${escapeHtml(o.asset)}
             ${topCoinBadge}
-            <span class="ml-1.5 text-[10px] text-slate-500 font-mono">${o.delta_symbol}</span>
+            <span class="ml-1.5 text-[10px] text-slate-500 font-mono">${escapeHtml(o.delta_symbol)}</span>
           </div>
           <div class="text-[10px] text-slate-400 font-mono">
             Delta: $${formatPrice(o.delta_price)} | CDCX: $${formatPrice(o.cdcx_price)}
@@ -490,7 +492,7 @@ function renderOpportunitiesTable() {
         <td class="py-3 px-4">${actionBadge}</td>
         <td class="py-3 px-4">${safetyBadge}</td>
         <td class="py-3 px-4 text-right">
-          <button onclick="openTradeModal('${o.asset}')" class="px-3 py-1 rounded-lg text-xs font-semibold bg-brand-600 hover:bg-brand-500 text-white transition shadow-md shadow-brand-500/20">
+          <button data-asset="${escapeHtml(o.asset)}" onclick="openTradeModal(this.dataset.asset)" class="px-3 py-1 rounded-lg text-xs font-semibold bg-brand-600 hover:bg-brand-500 text-white transition shadow-md shadow-brand-500/20">
             Hedge
           </button>
         </td>
@@ -560,24 +562,24 @@ function renderPositions() {
         <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800 pb-3">
           <div class="flex items-center space-x-3">
             <span class="w-8 h-8 rounded-lg bg-emerald-500/20 text-emerald-400 font-bold flex items-center justify-center font-mono text-xs">
-              ${p.asset}
+              ${escapeHtml(p.asset)}
             </span>
             <div>
               <div class="font-bold text-white text-sm flex items-center flex-wrap gap-1.5">
-                ${p.asset} Hedged Arbitrage
-                <span class="px-2 py-0.5 rounded text-[10px] font-semibold bg-purple-500/20 text-purple-300">${p.leverage}x Leverage</span>
+                ${escapeHtml(p.asset)} Hedged Arbitrage
+                <span class="px-2 py-0.5 rounded text-[10px] font-semibold bg-purple-500/20 text-purple-300">${escapeHtml(p.leverage)}x Leverage</span>
                 <span class="px-2 py-0.5 rounded text-[10px] font-bold ${p.mode === 'LIVE' ? 'bg-red-500/20 text-red-400 border border-red-500/40' : 'bg-blue-500/20 text-blue-400 border border-blue-500/40'}">
                   ${p.mode === 'LIVE' ? '● LIVE POSITION' : '○ PAPER POSITION'}
                 </span>
               </div>
-              <div class="text-[11px] text-slate-400">Entry: ${p.entry_time} | Margin: ₹${p.capital_inr.toLocaleString()}</div>
+              <div class="text-[11px] text-slate-400">Entry: ${escapeHtml(p.entry_time)} | Margin: ₹${p.capital_inr.toLocaleString()}</div>
             </div>
           </div>
           <div class="flex items-center space-x-2">
-            <button onclick="triggerFundingAccrual('${p.id}')" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600/30 text-emerald-300 hover:bg-emerald-600/50 transition">
+            <button data-position-id="${escapeHtml(p.id)}" onclick="triggerFundingAccrual(this.dataset.positionId)" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600/30 text-emerald-300 hover:bg-emerald-600/50 transition">
               <i class="fa-solid fa-coins mr-1"></i> Accrue 8h Cycle
             </button>
-            <button onclick="closePosition('${p.id}')" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-red-600/20 text-red-300 hover:bg-red-600/40 transition">
+            <button data-position-id="${escapeHtml(p.id)}" onclick="closePosition(this.dataset.positionId)" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-red-600/20 text-red-300 hover:bg-red-600/40 transition">
               <i class="fa-solid fa-lock-open mr-1"></i> Close & Take Profit
             </button>
           </div>
@@ -589,10 +591,10 @@ function renderPositions() {
           <div class="bg-slate-900/60 p-3 rounded-xl border border-cyan-900/40 space-y-1">
             <div class="flex justify-between items-center text-cyan-400 font-bold">
               <span>LEG 1: DELTA INDIA</span>
-              <span class="px-1.5 py-0.5 rounded text-[10px] ${legD.side === 'LONG' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-red-500/20 text-red-400'}">${legD.side}</span>
+              <span class="px-1.5 py-0.5 rounded text-[10px] ${legD.side === 'LONG' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-red-500/20 text-red-400'}">${escapeHtml(legD.side)}</span>
             </div>
             <div class="flex justify-between text-slate-300">
-              <span>Symbol:</span> <span>${legD.symbol}</span>
+              <span>Symbol:</span> <span>${escapeHtml(legD.symbol)}</span>
             </div>
             <div class="flex justify-between text-slate-300">
               <span>Entry / Mark Price:</span> <span>$${formatPrice(legD.entry_price)} / $${formatPrice(legD.current_price)}</span>
@@ -606,10 +608,10 @@ function renderPositions() {
           <div class="bg-slate-900/60 p-3 rounded-xl border border-purple-900/40 space-y-1">
             <div class="flex justify-between items-center text-purple-400 font-bold">
               <span>LEG 2: COINDCX FUTURES</span>
-              <span class="px-1.5 py-0.5 rounded text-[10px] ${legC.side === 'LONG' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-red-500/20 text-red-400'}">${legC.side}</span>
+              <span class="px-1.5 py-0.5 rounded text-[10px] ${legC.side === 'LONG' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-red-500/20 text-red-400'}">${escapeHtml(legC.side)}</span>
             </div>
             <div class="flex justify-between text-slate-300">
-              <span>Symbol:</span> <span>${legC.symbol}</span>
+              <span>Symbol:</span> <span>${escapeHtml(legC.symbol)}</span>
             </div>
             <div class="flex justify-between text-slate-300">
               <span>Entry / Mark Price:</span> <span>$${formatPrice(legC.entry_price)} / $${formatPrice(legC.current_price)}</span>
@@ -1427,7 +1429,7 @@ function renderFeeModal() {
       const rt = o.roundtrip_fee_pct || 0.08;
       return `
         <tr>
-          <td class="py-1.5 font-semibold text-white">${o.asset} <span class="text-[9px] text-slate-500 font-mono">${o.delta_symbol}</span></td>
+          <td class="py-1.5 font-semibold text-white">${escapeHtml(o.asset)} <span class="text-[9px] text-slate-500 font-mono">${escapeHtml(o.delta_symbol)}</span></td>
           <td class="py-1.5 text-emerald-400 font-bold">${dM.toFixed(2)}%</td>
           <td class="py-1.5 text-slate-400">${dT.toFixed(2)}%</td>
           <td class="py-1.5 text-purple-400 font-semibold">${cM.toFixed(2)}%</td>
@@ -1965,7 +1967,7 @@ function renderDailyJournal() {
         icon = '<i class="fa-solid fa-coins text-amber-400"></i>';
         typeBadge = '<span class="px-1.5 py-0.5 rounded text-[9px] font-mono bg-amber-500/20 text-amber-300">FUNDING</span>';
         const earnedVal = (typeof ev.earned_inr === 'number') ? ev.earned_inr.toFixed(2) : '0.00';
-        outcome = `Payout: <b class="text-emerald-400">+₹${earnedVal}</b> (Cycle #${ev.cycle_number || 1})`;
+        outcome = `Payout: <b class="text-emerald-400">+₹${earnedVal}</b> (Cycle #${escapeHtml(ev.cycle_number || 1)})`;
       } else if (ev.type === "EXIT") {
         icon = '<i class="fa-solid fa-flag-checkered text-emerald-400"></i>';
         typeBadge = '<span class="px-1.5 py-0.5 rounded text-[9px] font-mono bg-emerald-500/20 text-emerald-300">EXIT</span>';
@@ -1977,11 +1979,11 @@ function renderDailyJournal() {
       return `
         <div class="flex items-center justify-between p-2 rounded-lg bg-black/40 border border-slate-800/80 text-[11px] font-mono hover:border-slate-700 transition">
           <div class="flex items-center space-x-2 truncate">
-            <span class="text-slate-500 text-[10px]">${ev.time_ist || ''}</span>
+            <span class="text-slate-500 text-[10px]">${escapeHtml(ev.time_ist || '')}</span>
             ${icon}
             ${typeBadge}
-            <strong class="text-white">${ev.asset || 'N/A'}</strong>
-            <span class="text-[9px] px-1 py-0.2 rounded ${ev.mode === 'LIVE' ? 'bg-red-500/20 text-red-300' : 'bg-blue-500/20 text-blue-300'}">${ev.mode || 'PAPER'}</span>
+            <strong class="text-white">${escapeHtml(ev.asset || 'N/A')}</strong>
+            <span class="text-[9px] px-1 py-0.2 rounded ${ev.mode === 'LIVE' ? 'bg-red-500/20 text-red-300' : 'bg-blue-500/20 text-blue-300'}">${escapeHtml(ev.mode || 'PAPER')}</span>
           </div>
           <div class="text-right truncate ml-2">
             ${outcome}
@@ -2000,11 +2002,11 @@ function renderDailyJournal() {
             </div>
             <div>
               <div class="flex items-center space-x-2">
-                <h4 class="font-bold text-white text-base">${day.date}</h4>
-                <span class="text-xs text-slate-400 font-normal">(${day.day_name || ''})</span>
+                <h4 class="font-bold text-white text-base">${escapeHtml(day.date)}</h4>
+                <span class="text-xs text-slate-400 font-normal">(${escapeHtml(day.day_name || '')})</span>
                 ${statusBadge}
               </div>
-              <p class="text-xs text-slate-400">${day.trades_closed || 0} closed settlements • ${day.trades_opened || 0} trade entries</p>
+              <p class="text-xs text-slate-400">${escapeHtml(day.trades_closed || 0)} closed settlements • ${escapeHtml(day.trades_opened || 0)} trade entries</p>
             </div>
           </div>
           <div class="text-left sm:text-right">
@@ -2044,16 +2046,16 @@ function renderDailyJournal() {
           <div class="flex items-center text-amber-400 font-bold text-[11px] uppercase tracking-wider">
             <i class="fa-solid fa-pen-fancy mr-1.5"></i> Daily Algorithmic Journal Analysis
           </div>
-          <p class="font-sans text-[11px]">${day.journal_note || 'Delta-neutral funding arbitrage executed smoothly with maker limit fills.'}</p>
+          <p class="font-sans text-[11px]">${escapeHtml(day.journal_note || 'Delta-neutral funding arbitrage executed smoothly with maker limit fills.')}</p>
         </div>
 
         <!-- Expandable Events List Accordion -->
         <div class="pt-1">
-          <button onclick="toggleDayAccordion('${day.date}')" class="text-xs text-blue-400 hover:text-blue-300 font-semibold flex items-center transition">
-            <i id="accordionIcon-${day.date}" class="fa-solid fa-chevron-right mr-1.5 text-[10px] transition-transform"></i>
-            <span>View All Logged Events for ${day.date} (${(day.events || []).length} events)</span>
+          <button data-date="${escapeHtml(day.date)}" onclick="toggleDayAccordion(this.dataset.date)" class="text-xs text-blue-400 hover:text-blue-300 font-semibold flex items-center transition">
+            <i id="accordionIcon-${escapeHtml(day.date)}" class="fa-solid fa-chevron-right mr-1.5 text-[10px] transition-transform"></i>
+            <span>View All Logged Events for ${escapeHtml(day.date)} (${(day.events || []).length} events)</span>
           </button>
-          <div id="accordionContent-${day.date}" class="hidden mt-3 space-y-1.5 pl-2 border-l-2 border-slate-800">
+          <div id="accordionContent-${escapeHtml(day.date)}" class="hidden mt-3 space-y-1.5 pl-2 border-l-2 border-slate-800">
             ${eventsHtml || '<div class="text-slate-500 text-xs py-2">No individual events logged for this day.</div>'}
           </div>
         </div>
@@ -2116,7 +2118,7 @@ function renderLedgerTable() {
     } else if (e.event_type === "TRADE_CLOSE") {
       typeBadge = '<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 font-mono">EXIT</span>';
     } else {
-      typeBadge = `<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-800 text-slate-300 font-mono">${e.event_type}</span>`;
+      typeBadge = `<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-800 text-slate-300 font-mono">${escapeHtml(e.event_type)}</span>`;
     }
 
     const modeBadge = (e.mode === "LIVE")
@@ -2128,16 +2130,16 @@ function renderLedgerTable() {
 
     const deltaInfo = legD.symbol ? `
       <div>
-        <span class="font-bold text-cyan-400">${legD.side || ''}</span>
-        <span class="text-white ml-1">${legD.symbol}</span>
+        <span class="font-bold text-cyan-400">${escapeHtml(legD.side || '')}</span>
+        <span class="text-white ml-1">${escapeHtml(legD.symbol)}</span>
         <div class="text-[10px] text-slate-500">$${formatPrice(legD.entry_price || 0)}</div>
       </div>
     ` : '<span class="text-slate-500">-</span>';
 
     const cdcxInfo = legC.symbol ? `
       <div>
-        <span class="font-bold text-purple-400">${legC.side || ''}</span>
-        <span class="text-white ml-1">${legC.symbol}</span>
+        <span class="font-bold text-purple-400">${escapeHtml(legC.side || '')}</span>
+        <span class="text-white ml-1">${escapeHtml(legC.symbol)}</span>
         <div class="text-[10px] text-slate-500">$${formatPrice(legC.entry_price || 0)}</div>
       </div>
     ` : '<span class="text-slate-500">-</span>';
@@ -2162,25 +2164,25 @@ function renderLedgerTable() {
     return `
       <tr class="hover:bg-slate-900/50 transition">
         <td class="py-2.5 px-4 font-mono text-[11px] text-slate-400 whitespace-nowrap">
-          <div>${e.timestamp_ist || e.date}</div>
-          <div class="text-[9px] text-slate-600">${e.event_id}</div>
+          <div>${escapeHtml(e.timestamp_ist || e.date)}</div>
+          <div class="text-[9px] text-slate-600">${escapeHtml(e.event_id)}</div>
         </td>
         <td class="py-2.5 px-3 whitespace-nowrap">${typeBadge}</td>
         <td class="py-2.5 px-3 whitespace-nowrap">
-          <strong class="text-white">${e.asset}</strong>
+          <strong class="text-white">${escapeHtml(e.asset)}</strong>
           ${modeBadge}
         </td>
         <td class="py-2.5 px-4 font-mono text-xs whitespace-nowrap">${deltaInfo}</td>
         <td class="py-2.5 px-4 font-mono text-xs whitespace-nowrap">${cdcxInfo}</td>
         <td class="py-2.5 px-3 font-mono text-xs text-right whitespace-nowrap">
           ${e.capital_inr ? `₹${(e.capital_inr).toLocaleString()}` : '-'}
-          ${e.leverage ? `<span class="text-purple-400 text-[10px] block">${e.leverage}x Lev</span>` : ''}
+          ${e.leverage ? `<span class="text-purple-400 text-[10px] block">${escapeHtml(e.leverage)}x Lev</span>` : ''}
         </td>
         <td class="py-2.5 px-3 font-mono text-xs text-right text-cyan-400 font-semibold whitespace-nowrap">${spreadText}</td>
         <td class="py-2.5 px-3 font-mono text-xs text-right text-slate-400 whitespace-nowrap">${feesText}</td>
         <td class="py-2.5 px-4 font-mono text-xs text-right whitespace-nowrap">${pnlText}</td>
         <td class="py-2.5 px-3 text-center whitespace-nowrap">
-          <button onclick="openTradeReceiptModal('${e.event_id}')" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-[11px] transition" title="View Trade Execution Receipt">
+          <button data-event-id="${escapeHtml(e.event_id)}" onclick="openTradeReceiptModal(this.dataset.eventId)" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-[11px] transition" title="View Trade Execution Receipt">
             <i class="fa-regular fa-file-lines mr-1"></i> Receipt
           </button>
         </td>
@@ -2243,15 +2245,15 @@ function openTradeReceiptModal(eventId) {
       <div>
         <span class="text-[10px] text-slate-400 uppercase font-sans">Arbitrage Asset Pair</span>
         <div class="text-base font-bold text-white flex items-center">
-          ${ev.asset} Hedged Arbitrage
+          ${escapeHtml(ev.asset)} Hedged Arbitrage
           <span class="ml-2 px-2 py-0.5 rounded text-[10px] font-bold ${isLive ? 'bg-red-500/20 text-red-400 border border-red-500/40' : 'bg-blue-500/20 text-blue-400 border border-blue-500/40'}">
-            ${ev.mode}
+            ${escapeHtml(ev.mode)}
           </span>
         </div>
       </div>
       <div class="text-right">
         <span class="text-[10px] text-slate-400 uppercase font-sans">Event Date & Time (IST)</span>
-        <div class="text-xs font-bold text-emerald-400">${ev.timestamp_ist || ev.date}</div>
+        <div class="text-xs font-bold text-emerald-400">${escapeHtml(ev.timestamp_ist || ev.date)}</div>
       </div>
     </div>
 
@@ -2261,10 +2263,10 @@ function openTradeReceiptModal(eventId) {
       <div class="bg-slate-900/70 border border-cyan-900/50 p-3 rounded-xl space-y-1.5">
         <div class="flex items-center justify-between text-cyan-400 font-bold border-b border-slate-800 pb-1">
           <span>LEG 1: DELTA EXCHANGE INDIA</span>
-          <span class="px-1.5 py-0.2 rounded text-[10px] ${legD.side === 'LONG' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-red-500/20 text-red-400'}">${legD.side || 'LONG'}</span>
+          <span class="px-1.5 py-0.2 rounded text-[10px] ${legD.side === 'LONG' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-red-500/20 text-red-400'}">${escapeHtml(legD.side || 'LONG')}</span>
         </div>
         <div class="flex justify-between text-slate-300">
-          <span>Symbol:</span> <span class="font-bold text-white">${legD.symbol || '-'}</span>
+          <span>Symbol:</span> <span class="font-bold text-white">${escapeHtml(legD.symbol || '-')}</span>
         </div>
         <div class="flex justify-between text-slate-300">
           <span>Entry Price:</span> <span>$${formatPrice(legD.entry_price || 0)}</span>
@@ -2273,7 +2275,7 @@ function openTradeReceiptModal(eventId) {
           <span>Margin Allocated:</span> <span>₹${(legD.margin_inr || (ev.capital_inr ? ev.capital_inr / 2 : 0)).toLocaleString()}</span>
         </div>
         <div class="flex justify-between text-slate-400 text-[10px]">
-          <span>Order ID:</span> <span class="text-slate-500 font-mono">${legD.order_id || 'SIM-DEL-' + ev.position_id}</span>
+          <span>Order ID:</span> <span class="text-slate-500 font-mono">${escapeHtml(legD.order_id || 'SIM-DEL-' + ev.position_id)}</span>
         </div>
       </div>
 
@@ -2281,10 +2283,10 @@ function openTradeReceiptModal(eventId) {
       <div class="bg-slate-900/70 border border-purple-900/50 p-3 rounded-xl space-y-1.5">
         <div class="flex items-center justify-between text-purple-400 font-bold border-b border-slate-800 pb-1">
           <span>LEG 2: COINDCX FUTURES</span>
-          <span class="px-1.5 py-0.2 rounded text-[10px] ${legC.side === 'LONG' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-red-500/20 text-red-400'}">${legC.side || 'SHORT'}</span>
+          <span class="px-1.5 py-0.2 rounded text-[10px] ${legC.side === 'LONG' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-red-500/20 text-red-400'}">${escapeHtml(legC.side || 'SHORT')}</span>
         </div>
         <div class="flex justify-between text-slate-300">
-          <span>Symbol:</span> <span class="font-bold text-white">${legC.symbol || '-'}</span>
+          <span>Symbol:</span> <span class="font-bold text-white">${escapeHtml(legC.symbol || '-')}</span>
         </div>
         <div class="flex justify-between text-slate-300">
           <span>Entry Price:</span> <span>$${formatPrice(legC.entry_price || 0)}</span>
@@ -2293,7 +2295,7 @@ function openTradeReceiptModal(eventId) {
           <span>Margin Allocated:</span> <span>₹${(legC.margin_inr || (ev.capital_inr ? ev.capital_inr / 2 : 0)).toLocaleString()}</span>
         </div>
         <div class="flex justify-between text-slate-400 text-[10px]">
-          <span>Order ID:</span> <span class="text-slate-500 font-mono">${legC.order_id || 'SIM-CDCX-' + ev.position_id}</span>
+          <span>Order ID:</span> <span class="text-slate-500 font-mono">${escapeHtml(legC.order_id || 'SIM-CDCX-' + ev.position_id)}</span>
         </div>
       </div>
     </div>
@@ -2302,7 +2304,7 @@ function openTradeReceiptModal(eventId) {
     <div class="bg-black/50 border border-slate-800 p-3.5 rounded-xl space-y-2 text-xs">
       <div class="flex justify-between text-slate-300 pb-1 border-b border-slate-800">
         <span>Capital Deployed & Leverage:</span>
-        <span class="font-bold text-white">₹${(ev.capital_inr || 0).toLocaleString()} (${ev.leverage || 2}x Leverage)</span>
+        <span class="font-bold text-white">₹${(ev.capital_inr || 0).toLocaleString()} (${escapeHtml(ev.leverage || 2)}x Leverage)</span>
       </div>
       <div class="flex justify-between text-slate-300">
         <span>8-Hour Funding Rate Spread:</span>
@@ -2328,7 +2330,7 @@ function openTradeReceiptModal(eventId) {
     <!-- Audit Note -->
     <div class="text-[11px] text-slate-400 bg-slate-900/40 p-2.5 rounded-lg border border-slate-800/80">
       <i class="fa-solid fa-circle-info text-blue-400 mr-1"></i>
-      ${ev.notes || 'Delta-neutral funding arbitrage transaction verified.'}
+      ${escapeHtml(ev.notes || 'Delta-neutral funding arbitrage transaction verified.')}
     </div>
   `;
 
