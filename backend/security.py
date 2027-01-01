@@ -137,17 +137,33 @@ def verify_api_tokens(
         )
 
     candidates: List[str] = []
+    has_x_api_token = False
 
     if x_api_token is not None:
         if not x_api_token.strip():
             return (False, 401, "Empty X-API-Token header.")
         candidates.append(x_api_token.strip())
+        has_x_api_token = True
 
     if authorization is not None:
         parts = authorization.strip().split(None, 1)
-        if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+        scheme = parts[0].lower() if parts else ""
+        if scheme == "basic":
+            # Basic Auth belongs to the reverse-proxy perimeter (e.g. Caddy).
+            # When forwarded alongside X-API-Token, ignore it and verify X-API-Token.
+            # Basic Auth alone never grants access to protected FastAPI endpoints.
+            if not has_x_api_token:
+                return (
+                    False,
+                    401,
+                    "Authentication required. Provide X-API-Token or Authorization: Bearer <token>.",
+                )
+        elif scheme == "bearer":
+            if len(parts) != 2 or not parts[1].strip():
+                return (False, 401, "Invalid Authorization header. Expected 'Bearer <token>'.")
+            candidates.append(parts[1].strip())
+        else:
             return (False, 401, "Invalid Authorization header. Expected 'Bearer <token>'.")
-        candidates.append(parts[1].strip())
 
     if not candidates:
         return (

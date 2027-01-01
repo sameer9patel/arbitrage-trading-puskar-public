@@ -460,3 +460,99 @@ class TestTradingSafety:
             assert h["connected"] is False
             assert h["feed_status"] == "DISCONNECTED"
             assert h["latency_ms"] is None
+
+
+# ==========================================
+# 5. PHASE 2.1: FRONTEND AUTH & CADDY COMPATIBILITY
+# ==========================================
+class TestPhase21FrontendAndCaddyCompat:
+    def test_caddy_basic_auth_with_valid_x_api_token_succeeds(self, client, monkeypatch):
+        monkeypatch.setenv("PUSHKAR_API_TOKEN", TEST_TOKEN)
+        res = client.get(
+            "/api/config",
+            headers={
+                "Authorization": "Basic dXNlcjpwYXNz",
+                "X-API-Token": TEST_TOKEN,
+            },
+        )
+        assert res.status_code == 200
+        assert res.json()["paper_only_lock"] is True
+
+    def test_caddy_basic_auth_alone_never_bypasses_api_auth(self, client, monkeypatch):
+        monkeypatch.setenv("PUSHKAR_API_TOKEN", TEST_TOKEN)
+        res = client.get(
+            "/api/config",
+            headers={"Authorization": "Basic dXNlcjpwYXNz"},
+        )
+        assert res.status_code == 401
+
+    def test_caddy_basic_auth_with_wrong_x_api_token_rejected(self, client, monkeypatch):
+        monkeypatch.setenv("PUSHKAR_API_TOKEN", TEST_TOKEN)
+        res = client.get(
+            "/api/config",
+            headers={
+                "Authorization": "Basic dXNlcjpwYXNz",
+                "X-API-Token": "wrong-token",
+            },
+        )
+        assert res.status_code == 401
+
+    def test_frontend_uses_apifetch_with_no_hardcoded_secrets(self):
+        import re
+        from pathlib import Path
+
+        app_js = Path("frontend/app.js").read_text(encoding="utf-8")
+        index_html = Path("frontend/index.html").read_text(encoding="utf-8")
+
+        # Must not use unauthenticated window.open for CSV export
+        assert 'window.open("/api/ledger/export"' not in app_js
+        assert 'apiFetch("/api/ledger/export")' in app_js
+
+        # After "// Initialization", every /api/* call must go through apiFetch
+        _, after_init = app_js.split("// Initialization", 1)
+        assert re.search(r'(?<!api)fetch\s*\(\s*["\'`]/api/', after_init) is None
+
+        # Must use sessionStorage (not localStorage) and never pass token in URL query
+        assert "sessionStorage" in app_js
+        assert "localStorage" not in app_js
+        assert "?token=" not in app_js and "&token=" not in app_js
+        assert "PUSHKAR_API_TOKEN=" not in app_js
+
+        # Auth UI elements exist and broker pills are not hardcoded CONNECTED on load
+        assert 'id="apiAuthModal"' in index_html
+        assert 'id="apiAuthBanner"' in index_html
+        assert 'id="headerAuthBtn"' in index_html
+        assert "CHECKING..." in index_html
+        assert "renderBrokerPill" in app_js
+        assert "paper_only_lock" in app_js
+
+    def test_production_config_compat_missing_token(self, client, monkeypatch):
+        monkeypatch.delenv("PUSHKAR_API_TOKEN", raising=False)
+        # Dashboard HTML and public liveness still load cleanly so the UI can show the 503 banner
+        assert client.get("/").status_code == 200
+        health = client.get("/api/health")
+        assert health.status_code == 200
+        assert health.json()["mode"] == "PAPER"
+        assert health.json()["paper_only_lock"] is True
+        # Protected endpoints fail closed with HTTP 503
+        assert client.get("/api/trading/mode").status_code == 503
+        assert client.get("/api/bot/status").status_code == 503
+        assert client.get("/api/portfolio").status_code == 503
+        assert client.get("/api/ledger/export").status_code == 503
+
+    def test_autobot_and_paper_mode_served_safely_with_auth(self, client, auth_headers):
+        mode = client.get("/api/trading/mode", headers=auth_headers)
+        assert mode.status_code == 200
+        mdata = mode.json()
+        assert mdata["mode"] == "PAPER"
+        assert mdata["is_live"] is False
+        assert mdata["paper_only_lock"] is True
+        assert mdata["live_eligible"] is False
+
+        bot_status = client.get("/api/bot/status", headers=auth_headers)
+        assert bot_status.status_code == 200
+        bdata = bot_status.json()
+        assert bdata["running"] is False
+        assert bdata["config"]["enabled"] is False
+        assert bdata["config"]["live_mode"] is False
+        assert bdata["paper_only_lock"] is True

@@ -79,20 +79,23 @@
       <!-- Broker Connection Indicators (Delta Exchange India & CoinDCX) -->
       <div class="hidden xl:flex items-center space-x-2">
         <!-- Delta Exchange India Status Pill -->
-        <button onclick="openBrokerModal('delta')" id="deltaStatusPill" class="px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-emerald-500/15 text-emerald-400 border border-emerald-500/40 flex items-center hover:bg-emerald-500/25 transition shadow-sm shadow-emerald-500/10 cursor-pointer" title="Click to View Delta India Connection Details">
-          <span class="w-2 h-2 rounded-full bg-emerald-400 mr-1.5 animate-pulse"></span>
-          <span>DELTA INDIA:</span> <span class="text-white font-bold font-mono ml-1">CONNECTED</span>
+        <button onclick="openBrokerModal('delta')" id="deltaStatusPill" class="px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-slate-800/80 text-slate-300 border border-slate-700/80 flex items-center hover:bg-slate-800 transition cursor-pointer" title="Click to View Delta India Connection Details">
+          <span class="w-2 h-2 rounded-full bg-slate-400 mr-1.5"></span>
+          <span>DELTA INDIA:</span> <span class="text-slate-200 font-bold font-mono ml-1">CHECKING...</span>
         </button>
 
         <!-- CoinDCX Status Pill -->
-        <button onclick="openBrokerModal('coindcx')" id="coindcxStatusPill" class="px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-emerald-500/15 text-emerald-400 border border-emerald-500/40 flex items-center hover:bg-emerald-500/25 transition shadow-sm shadow-emerald-500/10 cursor-pointer" title="Click to View CoinDCX Connection Details">
-          <span class="w-2 h-2 rounded-full bg-emerald-400 mr-1.5 animate-pulse"></span>
-          <span>COINDCX:</span> <span class="text-white font-bold font-mono ml-1">CONNECTED</span>
+        <button onclick="openBrokerModal('coindcx')" id="coindcxStatusPill" class="px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-slate-800/80 text-slate-300 border border-slate-700/80 flex items-center hover:bg-slate-800 transition cursor-pointer" title="Click to View CoinDCX Connection Details">
+          <span class="w-2 h-2 rounded-full bg-slate-400 mr-1.5"></span>
+          <span>COINDCX:</span> <span class="text-slate-200 font-bold font-mono ml-1">CHECKING...</span>
         </button>
       </div>
 
       <!-- Quick Actions -->
       <div class="flex items-center space-x-2">
+        <button onclick="openApiAuthModal()" id="headerAuthBtn" class="px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-slate-800 text-slate-300 border border-slate-700 hover:border-blue-500 transition flex items-center" title="Configure session API token (X-API-Token)">
+          <i id="headerAuthIcon" class="fa-solid fa-key mr-1.5 text-slate-400"></i> <span id="headerAuthText" class="hidden sm:inline">Auth</span>
+        </button>
         <button onclick="toggleBotQuick()" id="headerBotBtn" class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-800 text-slate-300 border border-slate-700 hover:border-emerald-500 transition flex items-center" title="Toggle Auto-Trading Bot">
           <i id="headerBotIcon" class="fa-solid fa-robot mr-1.5 text-slate-400"></i> Auto-Bot: <span id="headerBotStatusText" class="ml-1 text-slate-400 font-bold">OFF</span>
         </button>
@@ -105,6 +108,21 @@
       </div>
     </div>
   </header>
+
+  <!-- API Authentication / Server Configuration Banner -->
+  <div id="apiAuthBanner" class="hidden max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-3">
+    <div id="apiAuthBannerBox" class="rounded-xl border border-amber-500/40 bg-amber-950/30 px-4 py-2.5 flex items-center justify-between gap-3 text-xs text-amber-200">
+      <div class="flex items-center space-x-2 min-w-0">
+        <i id="apiAuthBannerIcon" class="fa-solid fa-lock text-amber-400 flex-shrink-0"></i>
+        <span id="apiAuthBannerMessage" class="truncate">API authentication required for protected controls.</span>
+      </div>
+      <div class="flex items-center space-x-2 flex-shrink-0">
+        <button id="apiAuthBannerActionBtn" onclick="openApiAuthModal()" class="px-3 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-200 font-semibold transition">
+          Enter Token
+        </button>
+      </div>
+    </div>
+  </div>
 
   <!-- Persistent Live Mode Warning Banner (Visible only in LIVE Mode) -->
   <div id="liveTradingBanner" class="hidden bg-gradient-to-r from-red-950 via-red-900 to-red-950 border-b border-red-500/80 text-white px-4 py-2.5 shadow-2xl sticky top-16 z-30">
@@ -1332,12 +1350,50 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261207_2020"></script>
-  <script>
-    // Immediate failsafe: trigger ledger & journal fetch
-    if (typeof loadLedgerAndJournal === 'function') {
-      loadLedgerAndJournal();
-    }
-  </script>
+  <!-- Session API Authentication Modal -->
+  <div id="apiAuthModal" class="fixed inset-0 bg-black/80 backdrop-blur-md z-50 hidden flex items-center justify-center p-4">
+    <div class="bg-[#111827] border border-slate-800 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
+      <div class="flex items-center justify-between border-b border-slate-800 pb-3">
+        <div class="flex items-center space-x-3">
+          <div class="w-10 h-10 rounded-xl bg-blue-500/20 text-blue-400 flex items-center justify-center">
+            <i class="fa-solid fa-key text-lg"></i>
+          </div>
+          <div>
+            <h3 class="font-bold text-white text-base">API Authentication</h3>
+            <p class="text-xs text-slate-400">Session-only <code class="font-mono text-slate-300">X-API-Token</code></p>
+          </div>
+        </div>
+        <button onclick="closeApiAuthModal()" class="text-slate-400 hover:text-white"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+
+      <p class="text-xs text-slate-400 leading-relaxed">
+        Enter the server's <code class="font-mono text-slate-200">PUSHKAR_API_TOKEN</code> to unlock protected portfolio, ledger, broker, bot, and configuration controls. The token is kept only in browser <code class="font-mono text-slate-200">sessionStorage</code> for this tab and is never hardcoded or placed in URLs. If your reverse proxy (Caddy) injects <code class="font-mono text-slate-200">X-API-Token</code> automatically, you can leave this blank.
+      </p>
+
+      <div class="space-y-2">
+        <label for="apiAuthTokenInput" class="block text-xs font-semibold text-slate-300">API Token</label>
+        <input id="apiAuthTokenInput" type="password" autocomplete="off" spellcheck="false" placeholder="Paste PUSHKAR_API_TOKEN"
+          onkeydown="if (event.key === 'Enter') saveApiAuthToken();"
+          class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-sm text-white font-mono focus:outline-none focus:border-blue-500">
+        <p id="apiAuthModalMessage" class="text-xs text-slate-400 min-h-[16px]"></p>
+      </div>
+
+      <div class="flex items-center justify-between pt-3 border-t border-slate-800 gap-2">
+        <button onclick="clearApiAuthToken()" class="px-3 py-2 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition">
+          Clear Token
+        </button>
+        <div class="flex items-center space-x-2">
+          <button onclick="closeApiAuthModal()" class="px-3 py-2 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-300 transition">
+            Cancel
+          </button>
+          <button id="apiAuthSaveBtn" onclick="saveApiAuthToken()" class="px-4 py-2 rounded-xl text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white transition">
+            Verify &amp; Save
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=phase2_1"></script>
 </body>
 </html>
