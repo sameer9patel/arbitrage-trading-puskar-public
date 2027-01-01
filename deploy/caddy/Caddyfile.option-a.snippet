@@ -1,0 +1,46 @@
+# Additive Caddy snippet for Pushkar Arbitrage Suite — Option A
+# Target container: cryptoarb2-caddy-1 (DO NOT overwrite the existing Caddyfile)
+#
+# Option A: Caddy enforces basic_auth at the perimeter AND injects X-API-Token
+# upstream so operators do not need to enter/store PUSHKAR_API_TOKEN in browser
+# sessionStorage.
+#
+# Prerequisites:
+# 1. Back up the live Caddyfile first (deploy/scripts/backup_vps.sh saves Caddyfile.bak).
+# 2. Provide PUSHKAR_API_TOKEN in cryptoarb2-caddy-1's container environment
+#    (same value as /docker/cryptoarb2/.env; never hardcode the literal secret here).
+# 3. Ensure your existing basic_auth block remains intact.
+# 4. Validate BEFORE reload:
+#      docker exec cryptoarb2-caddy-1 caddy validate --config /etc/caddy/Caddyfile
+# 5. Reload Caddy (zero downtime; do NOT restart unrelated containers):
+#      docker exec cryptoarb2-caddy-1 caddy reload --config /etc/caddy/Caddyfile
+
+<your-production-domain> {
+    # Keep your existing basic_auth directive and hashed password here.
+    basic_auth {
+        <operator-username> <bcrypt-password-hash>
+    }
+
+    # Public liveness probe (optional — keep restricted if preferred).
+    handle /api/health {
+        reverse_proxy cryptoarb2-app-1:8888
+    }
+
+    # All application & API routes: overwrite any client-supplied X-API-Token.
+    # If Caddy proxies via the host loopback instead of Docker DNS, replace
+    # `cryptoarb2-app-1:8888` with `127.0.0.1:8888` to match your live Caddyfile.
+    handle {
+        reverse_proxy cryptoarb2-app-1:8888 {
+            header_up X-API-Token {$PUSHKAR_API_TOKEN}
+            health_uri /api/health
+            health_interval 30s
+            health_timeout 5s
+        }
+    }
+
+    header {
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "no-referrer"
+    }
+}
