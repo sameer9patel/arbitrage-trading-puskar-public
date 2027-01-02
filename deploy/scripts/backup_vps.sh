@@ -37,6 +37,7 @@ BACKUP_STOP_APP="${BACKUP_STOP_APP:-0}"
 
 STOP_TIMEOUT_SEC="${STOP_TIMEOUT_SEC:-20}"
 STOP_SETTLE_WAIT="${STOP_SETTLE_WAIT:-$(( STOP_TIMEOUT_SEC + 5 ))}"
+STOP_RECOVERY_WAIT="${STOP_RECOVERY_WAIT:-5}"
 
 APP_STOPPED_BY_BACKUP=0
 QUIESCED="false"
@@ -50,10 +51,25 @@ TRAP_ACTIVE=0
 log() { printf '[backup-vps %s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 die() { log "ERROR: $*"; exit 1; }
 
+terminate_and_reap_pid() {
+  local pid="$1" grace_end
+  [ -n "$pid" ] || return 0
+  if kill -0 "$pid" >/dev/null 2>&1; then
+    kill -TERM "$pid" >/dev/null 2>&1 || true
+    grace_end=$(( $(date +%s) + 2 ))
+    while kill -0 "$pid" >/dev/null 2>&1 && [ "$(date +%s)" -lt "$grace_end" ]; do
+      sleep 0.1
+    done
+    if kill -0 "$pid" >/dev/null 2>&1; then
+      kill -KILL "$pid" >/dev/null 2>&1 || true
+    fi
+  fi
+  wait "$pid" >/dev/null 2>&1 || true
+}
+
 stop_snapshot_helper() {
   if [ -n "$SNAPSHOT_PID" ]; then
-    kill "$SNAPSHOT_PID" >/dev/null 2>&1 || true
-    wait "$SNAPSHOT_PID" >/dev/null 2>&1 || true
+    terminate_and_reap_pid "$SNAPSHOT_PID"
     SNAPSHOT_PID=""
   fi
   if [ "$SNAPSHOT_STARTED" = "1" ] && [ -n "$SNAPSHOT_CONTAINER_NAME" ] && command -v docker >/dev/null 2>&1; then
@@ -62,34 +78,68 @@ stop_snapshot_helper() {
   fi
 }
 
+# Return codes:
+#   0  docker stop settled cleanly; caller should restart APP_CONTAINER and preserve original rc
+#   2  docker stop CLI hung and was terminated/reaped, AND APP_CONTAINER is confirmed stopped;
+#      caller should perform verified restart while exiting 2 so operator inspects timeout
+#   1  stop state remains unsettled/ambiguous; caller must NOT race docker start and must exit 2
 wait_for_stop_to_settle() {
-  local stop_rc=0 stop_deadline settle_deadline state
+  local stop_rc=0 stop_timed_out=0 stop_deadline settle_deadline recovery_deadline state
   stop_deadline=$(( $(date +%s) + STOP_TIMEOUT_SEC + 5 ))
 
   if [ -n "$STOP_PID" ]; then
     log "Waiting for in-flight docker stop (pid=${STOP_PID}) to finish before restarting ${APP_CONTAINER}..."
     while kill -0 "$STOP_PID" >/dev/null 2>&1; do
       if [ "$(date +%s)" -ge "$stop_deadline" ]; then
-        log "CRITICAL: In-flight docker stop (pid=${STOP_PID}) timed out after $((STOP_TIMEOUT_SEC + 5))s — refusing to issue racing docker start. Verify ${APP_CONTAINER} manually!"
+        log "CRITICAL: In-flight docker stop (pid=${STOP_PID}) timed out after $((STOP_TIMEOUT_SEC + 5))s — terminating and reaping hung CLI process..."
+        terminate_and_reap_pid "$STOP_PID"
         STOP_PID=""
-        STOP_IN_PROGRESS=0
-        return 1
+        stop_timed_out=1
+        stop_rc=124
+        break
       fi
       sleep 0.25
     done
-    if wait "$STOP_PID" >/dev/null 2>&1; then
-      stop_rc=0
-    else
-      stop_rc=$?
+    if [ "$stop_timed_out" = "0" ]; then
+      if wait "$STOP_PID" >/dev/null 2>&1; then
+        stop_rc=0
+      else
+        stop_rc=$?
+      fi
+      STOP_PID=""
     fi
-    STOP_PID=""
+  fi
+
+  state="$(docker inspect --format '{{.State.Status}}' "$APP_CONTAINER" 2>/dev/null || printf 'unknown')"
+
+  # After a hung STOP_PID was terminated/reaped, give any completing daemon stop
+  # a bounded recovery window to reach a terminal stopped state before restarting.
+  if [ "$stop_timed_out" = "1" ]; then
+    if [ "$state" = "stopping" ] && [ "$STOP_RECOVERY_WAIT" -gt 0 ]; then
+      log "Hung docker stop CLI terminated with state='${state}'; waiting up to ${STOP_RECOVERY_WAIT}s for daemon stop to finish..."
+      recovery_deadline=$(( $(date +%s) + STOP_RECOVERY_WAIT ))
+      while [ "$state" = "stopping" ] && [ "$(date +%s)" -lt "$recovery_deadline" ]; do
+        sleep 0.25
+        state="$(docker inspect --format '{{.State.Status}}' "$APP_CONTAINER" 2>/dev/null || printf 'unknown')"
+      done
+    fi
+    STOP_IN_PROGRESS=0
+    case "$state" in
+      exited|dead|created)
+        log "Container ${APP_CONTAINER} is now '${state}' after terminating hung docker stop — attempting verified recovery restart (will still exit 2)."
+        return 2
+        ;;
+      *)
+        log "CRITICAL: Hung docker stop (terminated) did not settle ${APP_CONTAINER} (state='${state}') — refusing to issue racing docker start. Verify ${APP_CONTAINER} manually!"
+        return 1
+        ;;
+    esac
   fi
 
   # If the docker stop CLI exited cleanly (0), dockerd has finished stopping.
   # If the CLI exited non-zero (e.g. killed mid-flight by process-group SIGINT),
   # 'running' does NOT prove a pending daemon stop is gone — wait up to the full
   # STOP_SETTLE_WAIT window (default STOP_TIMEOUT_SEC + 5) and fail closed on timeout.
-  state="$(docker inspect --format '{{.State.Status}}' "$APP_CONTAINER" 2>/dev/null || printf 'unknown')"
   if [ "$stop_rc" -ne 0 ] && { [ "$state" = "running" ] || [ "$state" = "stopping" ]; }; then
     if [ "$STOP_SETTLE_WAIT" -gt 0 ]; then
       log "docker stop exited ${stop_rc} with state='${state}'; waiting up to ${STOP_SETTLE_WAIT}s for pending stop to settle..."
@@ -124,8 +174,17 @@ cleanup_restart_app() {
   trap - EXIT INT TERM
 
   if [ "$STOP_IN_PROGRESS" = "1" ]; then
-    if ! wait_for_stop_to_settle; then
+    local settle_rc=0
+    if wait_for_stop_to_settle; then
+      settle_rc=0
+    else
+      settle_rc=$?
+    fi
+    if [ "$settle_rc" -eq 1 ]; then
       APP_STOPPED_BY_BACKUP=0
+      rc=2
+    elif [ "$settle_rc" -eq 2 ]; then
+      # CLI timed out & was terminated/reaped, container IS stopped: attempt verified restart, exit 2.
       rc=2
     fi
   elif [ "$rc" -ge 128 ]; then
