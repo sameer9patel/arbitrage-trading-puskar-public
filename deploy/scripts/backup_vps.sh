@@ -35,9 +35,8 @@ DATA_VOLUME="${DATA_VOLUME:-cryptoarb2_app_data}"
 ALPINE_IMAGE="${ALPINE_IMAGE:-alpine:3.20}"
 BACKUP_STOP_APP="${BACKUP_STOP_APP:-0}"
 
-STOP_TIMEOUT_SEC="${STOP_TIMEOUT_SEC:-20}"
-STOP_SETTLE_WAIT="${STOP_SETTLE_WAIT:-$(( STOP_TIMEOUT_SEC + 5 ))}"
-STOP_RECOVERY_WAIT="${STOP_RECOVERY_WAIT:-5}"
+STOP_TIMEOUT_SEC="${STOP_TIMEOUT_SEC-20}"
+STOP_RECOVERY_WAIT="${STOP_RECOVERY_WAIT-5}"
 
 APP_STOPPED_BY_BACKUP=0
 QUIESCED="false"
@@ -234,6 +233,20 @@ command -v sha256sum >/dev/null 2>&1 || die "sha256sum is required"
 if [ "$BACKUP_STOP_APP" != "0" ] && [ "$BACKUP_STOP_APP" != "1" ]; then
   die "BACKUP_STOP_APP must be 0 or 1 (got: $BACKUP_STOP_APP)"
 fi
+
+require_positive_int() {
+  local name="$1" val="$2"
+  if ! [[ "$val" =~ ^[1-9][0-9]*$ ]]; then
+    die "${name} must be a positive integer (got: '${val}')"
+  fi
+}
+
+require_positive_int "STOP_TIMEOUT_SEC" "$STOP_TIMEOUT_SEC"
+require_positive_int "STOP_RECOVERY_WAIT" "$STOP_RECOVERY_WAIT"
+if [ -z "${STOP_SETTLE_WAIT+x}" ]; then
+  STOP_SETTLE_WAIT="$(( STOP_TIMEOUT_SEC + 5 ))"
+fi
+require_positive_int "STOP_SETTLE_WAIT" "$STOP_SETTLE_WAIT"
 
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 DEST="${BACKUP_DIR}/${STAMP}"

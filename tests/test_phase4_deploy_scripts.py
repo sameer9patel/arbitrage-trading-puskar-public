@@ -1117,7 +1117,7 @@ if args[0] == "stop":
         ], start_new_session=True)
     else:
         STATE.write_text("stopping", encoding="utf-8")
-    # Hang longer than STOP_TIMEOUT_SEC + 5 (using STOP_TIMEOUT_SEC=-4 below -> deadline ~1s)
+    # Hang longer than STOP_TIMEOUT_SEC + 5 (using STOP_TIMEOUT_SEC=1 below -> deadline ~6s)
     time.sleep(30)
     sys.exit(0)
 if args[0] == "start":
@@ -1129,7 +1129,7 @@ sys.exit(0)
 """)
         env = _base_deploy_env(tmp_path, compose, env_file, mock_bin)
         env["BACKUP_STOP_APP"] = "1"
-        env["STOP_TIMEOUT_SEC"] = "-4"   # stop_deadline = now + 1s (keeps test fast)
+        env["STOP_TIMEOUT_SEC"] = "1"    # valid small positive int -> stop_deadline = now + 6s
         env["STOP_RECOVERY_WAIT"] = "3" if daemon_mode == "exited_after_delay" else "1"
         proc = subprocess.Popen(
             ["bash", str(BACKUP_SCRIPT)],
@@ -1144,7 +1144,7 @@ sys.exit(0)
             time.sleep(0.05)
         hung_pid = int(stop_pid_file.read_text(encoding="utf-8").strip())
         proc.send_signal(15)
-        out, err = proc.communicate(timeout=12)
+        out, err = proc.communicate(timeout=18)
         combined = out + err
         assert proc.returncode == 2, f"Expected exit 2 on hung STOP_PID, got {proc.returncode}: {combined}"
         assert expect_msg in combined
@@ -1225,7 +1225,7 @@ sys.exit(0)
 """)
         env = _base_deploy_env(tmp_path, compose, env_file, mock_bin)
         env["BACKUP_STOP_APP"] = "1"
-        env["STOP_TIMEOUT_SEC"] = "-4"   # stop_deadline = now + 1s
+        env["STOP_TIMEOUT_SEC"] = "1"    # valid small positive int -> stop_deadline = now + 6s
         env["STOP_RECOVERY_WAIT"] = "3" if daemon_mode == "exited_after_delay" else "1"
         start_t = time.monotonic()
         res = subprocess.run(
@@ -1233,11 +1233,11 @@ sys.exit(0)
             env=env,
             capture_output=True,
             text=True,
-            timeout=12,
+            timeout=18,
         )
         elapsed = time.monotonic() - start_t
         combined = res.stdout + res.stderr
-        assert elapsed < 10.0, f"Normal path hung instead of timing out (elapsed={elapsed:.2f}s)"
+        assert elapsed < 15.0, f"Normal path hung instead of timing out (elapsed={elapsed:.2f}s)"
         assert res.returncode == 2, f"Expected exit 2 on normal-path hung stop, got {res.returncode}: {combined}"
         assert expect_msg in combined
         assert not (tmp_path / "backups" / "LATEST").exists()
@@ -1257,6 +1257,34 @@ sys.exit(0)
         else:
             assert "docker start cryptoarb2-app-1" not in calls
             assert "Restarted cryptoarb2-app-1" not in combined
+
+    @pytest.mark.parametrize("var_name", [
+        "STOP_TIMEOUT_SEC",
+        "STOP_SETTLE_WAIT",
+        "STOP_RECOVERY_WAIT",
+    ])
+    @pytest.mark.parametrize("bad_val", ["", "0", "-1", "-4", "1.5", "abc", " 5"])
+    def test_audit_backup_rejects_invalid_timeout_values_before_docker(
+        self, tmp_path, var_name, bad_val
+    ):
+        compose, env_file, _ = _make_valid_env(tmp_path)
+        mock_bin, log_file = _install_mock_docker_and_curl(tmp_path)
+        env = _base_deploy_env(tmp_path, compose, env_file, mock_bin)
+        env["BACKUP_STOP_APP"] = "1"
+        env[var_name] = bad_val
+        res = subprocess.run(
+            ["bash", str(BACKUP_SCRIPT)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert res.returncode != 0
+        combined = res.stdout + res.stderr
+        assert f"{var_name} must be a positive integer" in combined
+        # Must fail BEFORE creating backup dir or invoking docker
+        assert not (tmp_path / "backups").exists()
+        assert not log_file.exists()
 
     @pytest.mark.parametrize("meta_mode", ["missing", "empty_sha", "wrong_sha"])
     def test_audit_rollback_mode_fails_closed_on_sha_mismatch(self, tmp_path, meta_mode):
