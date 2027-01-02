@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Pre-deploy backup script for Pushkar Arbitrage Suite (Docker stack on srv2268139).
-# Preparation-only: does NOT modify running containers, volumes, .env, or Caddy.
+# Preparation-only: does NOT modify compose files, .env, images, or Caddy.
 #
 # Creates a timestamped, mode-0700 backup under BACKUP_DIR containing:
 #   - env.backup              (mode 0600 copy of ENV_FILE)
@@ -9,7 +9,17 @@
 #   - app_data.tar.gz         (read-only snapshot of Docker volume DATA_VOLUME)
 #   - prev_git_sha.txt        (currently checked-out commit, if git repo)
 #   - container_meta.json     (redacted container inspect: no Env secret values)
+#   - backup_meta.txt         (timestamp, volume, quiesced flag)
 #   - SHA256SUMS              (integrity checksums for backup verification)
+#
+# Consistency note (P4-04):
+#   - Default BACKUP_STOP_APP=0 performs a hot snapshot (zero downtime), which
+#     protects single-file reads on PR #5+ (atomic JSON writes) but does NOT
+#     guarantee cross-file consistency across portfolio/ledger/journal/risk JSONs
+#     or protect pre-PR-#5 (21ddbb5) non-atomic writes from partial reads.
+#   - Set BACKUP_STOP_APP=1 for pre-deploy backups to briefly quiesce ONLY
+#     APP_CONTAINER (never Caddy or other services). A cleanup trap guarantees
+#     APP_CONTAINER is restarted even if tar, verification, or checksums fail.
 
 set -euo pipefail
 umask 077
@@ -23,21 +33,54 @@ CADDY_CONTAINER="${CADDY_CONTAINER:-cryptoarb2-caddy-1}"
 CADDYFILE_PATH="${CADDYFILE_PATH:-/etc/caddy/Caddyfile}"
 DATA_VOLUME="${DATA_VOLUME:-cryptoarb2_app_data}"
 ALPINE_IMAGE="${ALPINE_IMAGE:-alpine:3.20}"
+BACKUP_STOP_APP="${BACKUP_STOP_APP:-0}"
+
+APP_STOPPED_BY_BACKUP=0
+QUIESCED="false"
 
 log() { printf '[backup-vps %s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 die() { log "ERROR: $*"; exit 1; }
+
+cleanup_restart_app() {
+  local rc=$?
+  if [ "$APP_STOPPED_BY_BACKUP" = "1" ]; then
+    log "Cleanup trap: restarting ${APP_CONTAINER}..."
+    if docker start "$APP_CONTAINER" >/dev/null 2>&1; then
+      # Confirm container transitioned back to running state
+      local state
+      state="$(docker inspect --format '{{.State.Status}}' "$APP_CONTAINER" 2>/dev/null || printf 'unknown')"
+      if [ "$state" = "running" ]; then
+        log "Restarted ${APP_CONTAINER} (state=running)"
+      else
+        log "CRITICAL: ${APP_CONTAINER} start returned 0 but state is '${state}' — manual check required!"
+        rc=2
+      fi
+    else
+      log "CRITICAL: Failed to restart ${APP_CONTAINER} — manual intervention required!"
+      rc=2
+    fi
+    APP_STOPPED_BY_BACKUP=0
+  fi
+  exit "$rc"
+}
+
+trap cleanup_restart_app EXIT INT TERM
 
 command -v docker >/dev/null 2>&1 || die "docker is not installed or not on PATH"
 command -v sha256sum >/dev/null 2>&1 || die "sha256sum is required"
 [ -f "$COMPOSE_FILE" ] || die "COMPOSE_FILE not found: $COMPOSE_FILE"
 [ -f "$ENV_FILE" ] || die "ENV_FILE not found: $ENV_FILE"
 
+if [ "$BACKUP_STOP_APP" != "0" ] && [ "$BACKUP_STOP_APP" != "1" ]; then
+  die "BACKUP_STOP_APP must be 0 or 1 (got: $BACKUP_STOP_APP)"
+fi
+
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 DEST="${BACKUP_DIR}/${STAMP}"
 mkdir -p "$DEST"
 chmod 700 "$BACKUP_DIR" "$DEST"
 
-log "Starting backup to $DEST (project dir: $DEPLOY_DIR)"
+log "Starting backup to $DEST (project dir: $DEPLOY_DIR, quiesce=$BACKUP_STOP_APP)"
 
 # 1. Back up .env (strictly 0600, never printed)
 cp -a "$ENV_FILE" "${DEST}/env.backup"
@@ -72,33 +115,66 @@ else
 fi
 
 # 5. Save redacted container metadata (explicitly excludes Env to avoid leaking secrets)
+APP_WAS_RUNNING=0
 if docker inspect "$APP_CONTAINER" >/dev/null 2>&1; then
   docker inspect \
-    --format '{"Name":{{json .Name}},"Image":{{json .Image}},"State":{{json .State.Status}},"RestartPolicy":{{json .HostConfig.RestartPolicy}},"Mounts":{{json .Mounts}},"Ports":{{json .NetworkSettings.Ports}},"Labels":{{json .Config.Labels}}}' \
+    --format '{"Name":{{json .Name}},"Image":{{json .Image}},"ConfigImage":{{json .Config.Image}},"State":{{json .State.Status}},"RestartPolicy":{{json .HostConfig.RestartPolicy}},"Mounts":{{json .Mounts}},"Ports":{{json .NetworkSettings.Ports}},"Labels":{{json .Config.Labels}}}' \
     "$APP_CONTAINER" > "${DEST}/container_meta.json"
   chmod 600 "${DEST}/container_meta.json"
   log "Saved redacted container metadata -> container_meta.json"
+  if [ "$(docker inspect --format '{{.State.Running}}' "$APP_CONTAINER" 2>/dev/null || printf 'false')" = "true" ]; then
+    APP_WAS_RUNNING=1
+  fi
 else
   log "NOTE: App container ${APP_CONTAINER} not found; skipping container_meta.json"
 fi
 
-# 6. Snapshot Docker data volume read-only and verify archive integrity
-if docker volume inspect "$DATA_VOLUME" >/dev/null 2>&1; then
-  docker run --rm \
-    -v "${DATA_VOLUME}:/src:ro" \
-    -v "${DEST}:/dst" \
-    "$ALPINE_IMAGE" \
-    tar -czf /dst/app_data.tar.gz -C /src .
-  chmod 600 "${DEST}/app_data.tar.gz"
-  tar -tzf "${DEST}/app_data.tar.gz" >/dev/null || die "Backup archive verification failed: app_data.tar.gz"
-  log "Verified Docker volume snapshot: app_data.tar.gz"
-else
-  die "Required Docker volume not found: $DATA_VOLUME"
+# 6. Snapshot Docker data volume read-only (optionally quiesced with guaranteed restart)
+docker volume inspect "$DATA_VOLUME" >/dev/null 2>&1 || die "Required Docker volume not found: $DATA_VOLUME"
+
+if [ "$BACKUP_STOP_APP" = "1" ] && [ "$APP_WAS_RUNNING" = "1" ]; then
+  log "Quiescing ${APP_CONTAINER} briefly for consistent volume snapshot..."
+  # Mark before stopping in case SIGTERM/interrupt occurs mid-stop
+  APP_STOPPED_BY_BACKUP=1
+  docker stop --time 20 "$APP_CONTAINER" >/dev/null
+  QUIESCED="true"
+  log "${APP_CONTAINER} stopped for consistent backup"
+elif [ "$BACKUP_STOP_APP" = "0" ] && [ "$APP_WAS_RUNNING" = "1" ]; then
+  log "WARNING: Hot backup mode (BACKUP_STOP_APP=0). Use BACKUP_STOP_APP=1 for cross-file consistency or pre-PR-#5 snapshots."
 fi
 
-# 7. Write checksum manifest and latest pointer
+docker run --rm \
+  -v "${DATA_VOLUME}:/src:ro" \
+  -v "${DEST}:/dst" \
+  "$ALPINE_IMAGE" \
+  tar -czf /dst/app_data.tar.gz -C /src .
+chmod 600 "${DEST}/app_data.tar.gz"
+tar -tzf "${DEST}/app_data.tar.gz" >/dev/null || die "Backup archive verification failed: app_data.tar.gz"
+log "Verified Docker volume snapshot: app_data.tar.gz (quiesced=${QUIESCED})"
+
+# Restart app immediately after snapshot succeeds (before checksums finish);
+# trap remains armed as a safety net if anything fails before restart completes.
+if [ "$APP_STOPPED_BY_BACKUP" = "1" ]; then
+  log "Restarting ${APP_CONTAINER} immediately after volume snapshot..."
+  docker start "$APP_CONTAINER" >/dev/null
+  state="$(docker inspect --format '{{.State.Status}}' "$APP_CONTAINER" 2>/dev/null || printf 'unknown')"
+  [ "$state" = "running" ] || die "${APP_CONTAINER} did not return to running state (got: ${state})"
+  APP_STOPPED_BY_BACKUP=0
+  log "${APP_CONTAINER} is running again"
+fi
+
+# 7. Write backup metadata, checksum manifest, and latest pointer
+cat > "${DEST}/backup_meta.txt" <<EOF
+timestamp_utc=${STAMP}
+deploy_dir=${DEPLOY_DIR}
+app_container=${APP_CONTAINER}
+data_volume=${DATA_VOLUME}
+quiesced=${QUIESCED}
+EOF
+chmod 600 "${DEST}/backup_meta.txt"
+
 (cd "$DEST" && sha256sum ./* > SHA256SUMS && chmod 600 SHA256SUMS)
 printf '%s\n' "$DEST" > "${BACKUP_DIR}/LATEST"
 chmod 600 "${BACKUP_DIR}/LATEST"
 
-log "BACKUP OK: $DEST"
+log "BACKUP OK: $DEST (quiesced=${QUIESCED})"

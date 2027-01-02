@@ -2,39 +2,70 @@
 # Target container: cryptoarb2-caddy-1 (DO NOT overwrite the existing Caddyfile)
 #
 # Option A: Caddy enforces basic_auth at the perimeter AND injects X-API-Token
-# upstream so operators do not need to enter/store PUSHKAR_API_TOKEN in browser
+# upstream on /api/* routes only (excluding /api/health and /static/*) so
+# operators do not need to enter/store PUSHKAR_API_TOKEN in browser
 # sessionStorage.
 #
-# Prerequisites:
+# Networking requirements (P4-03):
+# - cryptoarb2-caddy-1 and cryptoarb2-app-1 must share a user-defined Docker
+#   network so DNS name `cryptoarb2-app-1` resolves.
+# - Inside cryptoarb2-app-1, /docker/cryptoarb2/.env MUST set HOST=0.0.0.0 and
+#   PORT=8888. Keep compose host port publishing restricted to
+#   "127.0.0.1:8888:8888" (or omit `ports:` entirely for internal-only access).
+# - If your live Caddyfile proxies via the host loopback instead of Docker DNS,
+#   replace `cryptoarb2-app-1:8888` with `127.0.0.1:8888`.
+#
+# Prerequisites & token validation (P4-05):
 # 1. Back up the live Caddyfile first (deploy/scripts/backup_vps.sh saves Caddyfile.bak).
 # 2. Provide PUSHKAR_API_TOKEN in cryptoarb2-caddy-1's container environment
-#    (same value as /docker/cryptoarb2/.env; never hardcode the literal secret here).
-# 3. Ensure your existing basic_auth block remains intact.
-# 4. Validate BEFORE reload:
+#    (exact same value as /docker/cryptoarb2/.env; never hardcode the secret here).
+# 3. IMPORTANT: `caddy validate` does NOT fail if {$PUSHKAR_API_TOKEN} is unset;
+#    it silently expands to an empty string (causing upstream HTTP 401). Always
+#    verify token presence and SHA-256 parity via deploy/scripts/deploy_vps.sh
+#    (verify_caddy_token_env) without printing the secret.
+# 4. Validate syntax BEFORE reload:
 #      docker exec cryptoarb2-caddy-1 caddy validate --config /etc/caddy/Caddyfile
 # 5. Reload Caddy (zero downtime; do NOT restart unrelated containers):
 #      docker exec cryptoarb2-caddy-1 caddy reload --config /etc/caddy/Caddyfile
 
 <your-production-domain> {
-    # Keep your existing basic_auth directive and hashed password here.
-    basic_auth {
+    # Health endpoint authentication policy (explicit, unambiguous):
+    # Option 1 (default below): keep /api/health publicly reachable for uptime
+    # probes (returns only {"status":"ok","mode":"PAPER","is_live":false,
+    # "paper_only_lock":true} — no secrets or key metadata).
+    # Option 2 (strict): remove the `not path /api/health` matcher and delete
+    # the `handle /api/health` block if you want /api/health behind basic_auth.
+    @protected not path /api/health
+    basic_auth @protected {
         <operator-username> <bcrypt-password-hash>
     }
 
-    # Public liveness probe (optional — keep restricted if preferred).
     handle /api/health {
-        reverse_proxy cryptoarb2-app-1:8888
+        reverse_proxy cryptoarb2-app-1:8888 {
+            # Never forward Basic Auth credentials or spoofed API tokens upstream.
+            header_up -Authorization
+            header_up -X-API-Token
+        }
     }
 
-    # All application & API routes: overwrite any client-supplied X-API-Token.
-    # If Caddy proxies via the host loopback instead of Docker DNS, replace
-    # `cryptoarb2-app-1:8888` with `127.0.0.1:8888` to match your live Caddyfile.
-    handle {
+    # Protected API routes only: strip client Authorization and overwrite any
+    # client-supplied X-API-Token with the server-side environment token.
+    handle /api/* {
         reverse_proxy cryptoarb2-app-1:8888 {
+            header_up -Authorization
             header_up X-API-Token {$PUSHKAR_API_TOKEN}
             health_uri /api/health
             health_interval 30s
             health_timeout 5s
+        }
+    }
+
+    # Frontend HTML/JS/CSS and static assets: keep behind basic_auth, strip
+    # Authorization, and do NOT inject X-API-Token on non-API asset requests.
+    handle {
+        reverse_proxy cryptoarb2-app-1:8888 {
+            header_up -Authorization
+            header_up -X-API-Token
         }
     }
 
