@@ -1165,6 +1165,99 @@ sys.exit(0)
             assert "docker start cryptoarb2-app-1" not in calls
             assert "Restarted cryptoarb2-app-1" not in combined
 
+    @pytest.mark.parametrize("daemon_mode,expect_restart,expect_msg", [
+        ("exited_now", True, "attempting verified recovery restart"),
+        ("exited_after_delay", True, "attempting verified recovery restart"),
+        ("stuck_stopping", False, "CRITICAL: Hung docker stop (terminated) did not settle"),
+    ])
+    def test_audit_backup_normal_path_hung_stop_no_signal(
+        self, tmp_path, daemon_mode, expect_restart, expect_msg
+    ):
+        import time
+
+        compose, env_file, _ = _make_valid_env(tmp_path)
+        mock_bin = tmp_path / "mock_bin"
+        mock_bin.mkdir(exist_ok=True)
+        log_file = tmp_path / "normal_hung_stop.log"
+        state_file = tmp_path / "normal_hung_stop_state.txt"
+        state_file.write_text("running", encoding="utf-8")
+        stop_pid_file = tmp_path / "normal_hung_stop.pid"
+
+        _write_exec(mock_bin / "docker", f"""#!/usr/bin/env python3
+import os, subprocess, sys, time
+from pathlib import Path
+LOG = {str(log_file)!r}
+STATE = Path({str(state_file)!r})
+PID_FILE = Path({str(stop_pid_file)!r})
+MODE = {daemon_mode!r}
+args = sys.argv[1:]
+with open(LOG, "a", encoding="utf-8") as f:
+    f.write("docker " + " ".join(args) + "\\n")
+if args[0] in ("ps", "volume", "rm", "run"):
+    sys.exit(0)
+if args[0] == "inspect":
+    fmt = args[args.index("--format") + 1] if "--format" in args else ""
+    if "Mounts" in fmt: print("{{}}")
+    elif "Running" in fmt: print("true" if STATE.read_text(encoding="utf-8") == "running" else "false")
+    elif "Status" in fmt: print(STATE.read_text(encoding="utf-8"))
+    sys.exit(0)
+if args[0] == "stop":
+    PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
+    if MODE == "exited_now":
+        STATE.write_text("exited", encoding="utf-8")
+    elif MODE == "exited_after_delay":
+        STATE.write_text("stopping", encoding="utf-8")
+        subprocess.Popen([
+            sys.executable, "-c",
+            f"import time; from pathlib import Path; time.sleep(1.5); Path({str(state_file)!r}).write_text('exited', encoding='utf-8')"
+        ], start_new_session=True)
+    else:
+        STATE.write_text("stopping", encoding="utf-8")
+    # Hang with NO SIGINT/SIGTERM sent to backup_vps.sh
+    time.sleep(30)
+    sys.exit(0)
+if args[0] == "start":
+    if STATE.read_text(encoding="utf-8") != "exited":
+        sys.exit(0)
+    STATE.write_text("running", encoding="utf-8")
+    sys.exit(0)
+sys.exit(0)
+""")
+        env = _base_deploy_env(tmp_path, compose, env_file, mock_bin)
+        env["BACKUP_STOP_APP"] = "1"
+        env["STOP_TIMEOUT_SEC"] = "-4"   # stop_deadline = now + 1s
+        env["STOP_RECOVERY_WAIT"] = "3" if daemon_mode == "exited_after_delay" else "1"
+        start_t = time.monotonic()
+        res = subprocess.run(
+            ["bash", str(BACKUP_SCRIPT)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=12,
+        )
+        elapsed = time.monotonic() - start_t
+        combined = res.stdout + res.stderr
+        assert elapsed < 10.0, f"Normal path hung instead of timing out (elapsed={elapsed:.2f}s)"
+        assert res.returncode == 2, f"Expected exit 2 on normal-path hung stop, got {res.returncode}: {combined}"
+        assert expect_msg in combined
+        assert not (tmp_path / "backups" / "LATEST").exists()
+        hung_pid = int(stop_pid_file.read_text(encoding="utf-8").strip())
+        time.sleep(0.2)
+        try:
+            os.kill(hung_pid, 0)
+            raise AssertionError(f"Hung docker stop PID {hung_pid} is still alive!")
+        except ProcessLookupError:
+            pass
+        calls = log_file.read_text(encoding="utf-8")
+        assert "docker run" not in calls
+        if expect_restart:
+            assert "docker start cryptoarb2-app-1" in calls
+            assert "Restarted cryptoarb2-app-1 (state=running)" in combined
+            assert state_file.read_text(encoding="utf-8") == "running"
+        else:
+            assert "docker start cryptoarb2-app-1" not in calls
+            assert "Restarted cryptoarb2-app-1" not in combined
+
     @pytest.mark.parametrize("meta_mode", ["missing", "empty_sha", "wrong_sha"])
     def test_audit_rollback_mode_fails_closed_on_sha_mismatch(self, tmp_path, meta_mode):
         origin = tmp_path / "origin.git"

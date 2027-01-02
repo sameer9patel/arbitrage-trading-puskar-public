@@ -299,9 +299,20 @@ if [ "$BACKUP_STOP_APP" = "1" ] && [ "$APP_WAS_RUNNING" = "1" ]; then
   STOP_IN_PROGRESS=1
   docker stop --time "$STOP_TIMEOUT_SEC" "$APP_CONTAINER" >/dev/null &
   STOP_PID=$!
-  wait "$STOP_PID"
-  STOP_PID=""
-  STOP_IN_PROGRESS=0
+  stop_settle_rc=0
+  if wait_for_stop_to_settle; then
+    stop_settle_rc=0
+  else
+    stop_settle_rc=$?
+  fi
+  if [ "$stop_settle_rc" -eq 1 ]; then
+    APP_STOPPED_BY_BACKUP=0
+    exit 2
+  elif [ "$stop_settle_rc" -eq 2 ]; then
+    # Hung CLI was terminated/reaped and container IS stopped:
+    # let cleanup trap perform verified recovery restart and exit 2 (skip backup).
+    exit 2
+  fi
   QUIESCED="true"
   log "${APP_CONTAINER} stopped for consistent backup"
 elif [ "$BACKUP_STOP_APP" = "0" ] && [ "$APP_WAS_RUNNING" = "1" ]; then
