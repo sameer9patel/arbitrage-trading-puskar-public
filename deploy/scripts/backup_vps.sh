@@ -35,10 +35,16 @@ DATA_VOLUME="${DATA_VOLUME:-cryptoarb2_app_data}"
 ALPINE_IMAGE="${ALPINE_IMAGE:-alpine:3.20}"
 BACKUP_STOP_APP="${BACKUP_STOP_APP:-0}"
 
+STOP_TIMEOUT_SEC="${STOP_TIMEOUT_SEC:-20}"
+STOP_SETTLE_WAIT="${STOP_SETTLE_WAIT:-3}"
+
 APP_STOPPED_BY_BACKUP=0
 QUIESCED="false"
 SNAPSHOT_CONTAINER_NAME="cryptoarb2-backup-$$-$(date -u +%s)"
 SNAPSHOT_PID=""
+SNAPSHOT_STARTED=0
+STOP_IN_PROGRESS=0
+STOP_PID=""
 TRAP_ACTIVE=0
 
 log() { printf '[backup-vps %s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
@@ -50,9 +56,44 @@ stop_snapshot_helper() {
     wait "$SNAPSHOT_PID" >/dev/null 2>&1 || true
     SNAPSHOT_PID=""
   fi
-  if [ -n "$SNAPSHOT_CONTAINER_NAME" ] && command -v docker >/dev/null 2>&1; then
+  if [ "$SNAPSHOT_STARTED" = "1" ] && [ -n "$SNAPSHOT_CONTAINER_NAME" ] && command -v docker >/dev/null 2>&1; then
     docker rm -f "$SNAPSHOT_CONTAINER_NAME" >/dev/null 2>&1 || true
+    SNAPSHOT_STARTED=0
   fi
+}
+
+wait_for_stop_to_settle() {
+  local stop_rc=0
+  if [ -n "$STOP_PID" ]; then
+    log "Waiting for in-flight docker stop (pid=${STOP_PID}) to finish before restarting ${APP_CONTAINER}..."
+    if wait "$STOP_PID" >/dev/null 2>&1; then
+      stop_rc=0
+    else
+      stop_rc=$?
+    fi
+    STOP_PID=""
+  fi
+
+  # If the docker stop CLI exited cleanly (0), dockerd has already finished stopping.
+  # If the CLI exited non-zero (e.g. killed mid-flight by process-group SIGINT),
+  # wait briefly for any in-flight daemon stop transition to settle before starting.
+  local state settle_deadline stop_deadline
+  state="$(docker inspect --format '{{.State.Status}}' "$APP_CONTAINER" 2>/dev/null || printf 'unknown')"
+  if [ "$stop_rc" -ne 0 ] && [ "$state" = "running" ] && [ "$STOP_SETTLE_WAIT" -gt 0 ]; then
+    settle_deadline=$(( $(date +%s) + STOP_SETTLE_WAIT ))
+    while [ "$state" = "running" ] && [ "$(date +%s)" -lt "$settle_deadline" ]; do
+      sleep 0.25
+      state="$(docker inspect --format '{{.State.Status}}' "$APP_CONTAINER" 2>/dev/null || printf 'unknown')"
+    done
+  fi
+
+  # Never race docker start while container is still in 'stopping' state.
+  stop_deadline=$(( $(date +%s) + STOP_TIMEOUT_SEC + 5 ))
+  while [ "$state" = "stopping" ] && [ "$(date +%s)" -lt "$stop_deadline" ]; do
+    sleep 0.25
+    state="$(docker inspect --format '{{.State.Status}}' "$APP_CONTAINER" 2>/dev/null || printf 'unknown')"
+  done
+  STOP_IN_PROGRESS=0
 }
 
 cleanup_restart_app() {
@@ -63,7 +104,9 @@ cleanup_restart_app() {
   TRAP_ACTIVE=1
   trap - EXIT INT TERM
 
-  if [ "$rc" -ge 128 ]; then
+  if [ "$STOP_IN_PROGRESS" = "1" ]; then
+    wait_for_stop_to_settle
+  elif [ "$rc" -ge 128 ]; then
     stop_snapshot_helper
   fi
 
@@ -172,10 +215,12 @@ if [ "$BACKUP_STOP_APP" = "1" ] && [ "$APP_WAS_RUNNING" = "1" ]; then
   log "Quiescing ${APP_CONTAINER} briefly for consistent volume snapshot..."
   # Mark before stopping in case SIGTERM/interrupt occurs mid-stop
   APP_STOPPED_BY_BACKUP=1
-  docker stop --time 20 "$APP_CONTAINER" >/dev/null &
-  SNAPSHOT_PID=$!
-  wait "$SNAPSHOT_PID"
-  SNAPSHOT_PID=""
+  STOP_IN_PROGRESS=1
+  docker stop --time "$STOP_TIMEOUT_SEC" "$APP_CONTAINER" >/dev/null &
+  STOP_PID=$!
+  wait "$STOP_PID"
+  STOP_PID=""
+  STOP_IN_PROGRESS=0
   QUIESCED="true"
   log "${APP_CONTAINER} stopped for consistent backup"
 elif [ "$BACKUP_STOP_APP" = "0" ] && [ "$APP_WAS_RUNNING" = "1" ]; then
@@ -183,6 +228,7 @@ elif [ "$BACKUP_STOP_APP" = "0" ] && [ "$APP_WAS_RUNNING" = "1" ]; then
 fi
 
 # Run snapshot in background + wait so SIGINT/SIGTERM interrupts promptly
+SNAPSHOT_STARTED=1
 docker run --rm --name "$SNAPSHOT_CONTAINER_NAME" \
   -v "${DATA_VOLUME}:/src:ro" \
   -v "${DEST}:/dst" \
@@ -191,6 +237,7 @@ docker run --rm --name "$SNAPSHOT_CONTAINER_NAME" \
 SNAPSHOT_PID=$!
 wait "$SNAPSHOT_PID"
 SNAPSHOT_PID=""
+SNAPSHOT_STARTED=0
 
 chmod 600 "${DEST}/app_data.tar.gz"
 tar -tzf "${DEST}/app_data.tar.gz" >/dev/null || die "Backup archive verification failed: app_data.tar.gz"
