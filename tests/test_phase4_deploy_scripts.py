@@ -1286,6 +1286,67 @@ sys.exit(0)
         assert not (tmp_path / "backups").exists()
         assert not log_file.exists()
 
+    @pytest.mark.parametrize("var_name,max_val", [
+        ("STOP_TIMEOUT_SEC", "300"),
+        ("STOP_SETTLE_WAIT", "600"),
+        ("STOP_RECOVERY_WAIT", "300"),
+    ])
+    def test_audit_backup_accepts_maximum_timeout_values(
+        self, tmp_path, var_name, max_val
+    ):
+        compose, env_file, _ = _make_valid_env(tmp_path)
+        mock_bin, log_file = _install_mock_docker_and_curl(tmp_path)
+        env = _base_deploy_env(tmp_path, compose, env_file, mock_bin)
+        env["BACKUP_STOP_APP"] = "1"
+        env[var_name] = max_val
+        res = subprocess.run(
+            ["bash", str(BACKUP_SCRIPT)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert (tmp_path / "backups" / "LATEST").is_file()
+        calls = log_file.read_text(encoding="utf-8")
+        if var_name == "STOP_TIMEOUT_SEC":
+            assert f"docker stop --time {max_val} cryptoarb2-app-1" in calls
+
+    @pytest.mark.parametrize("var_name,max_val", [
+        ("STOP_TIMEOUT_SEC", 300),
+        ("STOP_SETTLE_WAIT", 600),
+        ("STOP_RECOVERY_WAIT", 300),
+    ])
+    @pytest.mark.parametrize("bad_kind", ["max_plus_one", "overflow_21", "overflow_40"])
+    def test_audit_backup_rejects_over_limit_and_overflow_timeout_values(
+        self, tmp_path, var_name, max_val, bad_kind
+    ):
+        bad_val = {
+            "max_plus_one": str(max_val + 1),
+            "overflow_21": "9" * 21,
+            "overflow_40": "9" * 40,
+        }[bad_kind]
+        compose, env_file, _ = _make_valid_env(tmp_path)
+        mock_bin, log_file = _install_mock_docker_and_curl(tmp_path)
+        env = _base_deploy_env(tmp_path, compose, env_file, mock_bin)
+        env["BACKUP_STOP_APP"] = "1"
+        env[var_name] = bad_val
+        res = subprocess.run(
+            ["bash", str(BACKUP_SCRIPT)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert res.returncode != 0
+        combined = res.stdout + res.stderr
+        assert f"{var_name} must be a positive integer between 1 and {max_val}" in combined
+        assert "overflow" not in combined.lower()
+        assert "value too great" not in combined.lower()
+        # Must fail BEFORE creating backup dir or invoking docker
+        assert not (tmp_path / "backups").exists()
+        assert not log_file.exists()
+
     @pytest.mark.parametrize("meta_mode", ["missing", "empty_sha", "wrong_sha"])
     def test_audit_rollback_mode_fails_closed_on_sha_mismatch(self, tmp_path, meta_mode):
         origin = tmp_path / "origin.git"

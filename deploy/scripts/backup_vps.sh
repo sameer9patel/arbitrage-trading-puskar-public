@@ -21,6 +21,11 @@
 #     APP_CONTAINER (never Caddy or other services). A cleanup trap guarantees
 #     APP_CONTAINER is restarted even if tar, verification, or checksums fail.
 
+#   - Timeout bounds (validated before any backup directory or Docker call):
+#       STOP_TIMEOUT_SEC    default 20,  allowed 1..300 seconds
+#       STOP_SETTLE_WAIT    default STOP_TIMEOUT_SEC + 5, allowed 1..600 seconds
+#       STOP_RECOVERY_WAIT  default 5,   allowed 1..300 seconds
+
 set -euo pipefail
 umask 077
 
@@ -34,6 +39,10 @@ CADDYFILE_PATH="${CADDYFILE_PATH:-/etc/caddy/Caddyfile}"
 DATA_VOLUME="${DATA_VOLUME:-cryptoarb2_app_data}"
 ALPINE_IMAGE="${ALPINE_IMAGE:-alpine:3.20}"
 BACKUP_STOP_APP="${BACKUP_STOP_APP:-0}"
+
+MAX_STOP_TIMEOUT_SEC=300
+MAX_STOP_SETTLE_WAIT=600
+MAX_STOP_RECOVERY_WAIT=300
 
 STOP_TIMEOUT_SEC="${STOP_TIMEOUT_SEC-20}"
 STOP_RECOVERY_WAIT="${STOP_RECOVERY_WAIT-5}"
@@ -234,19 +243,26 @@ if [ "$BACKUP_STOP_APP" != "0" ] && [ "$BACKUP_STOP_APP" != "1" ]; then
   die "BACKUP_STOP_APP must be 0 or 1 (got: $BACKUP_STOP_APP)"
 fi
 
-require_positive_int() {
-  local name="$1" val="$2"
+require_bounded_int() {
+  local name="$1" val="$2" max_val="$3"
   if ! [[ "$val" =~ ^[1-9][0-9]*$ ]]; then
-    die "${name} must be a positive integer (got: '${val}')"
+    die "${name} must be a positive integer between 1 and ${max_val} (got: '${val}')"
+  fi
+  # Guard string length before Bash arithmetic to prevent 64-bit integer overflow.
+  if [ "${#val}" -gt "${#max_val}" ]; then
+    die "${name} must be a positive integer between 1 and ${max_val} (got: '${val}')"
+  fi
+  if [ "$(( 10#$val ))" -gt "$max_val" ]; then
+    die "${name} must be a positive integer between 1 and ${max_val} (got: '${val}')"
   fi
 }
 
-require_positive_int "STOP_TIMEOUT_SEC" "$STOP_TIMEOUT_SEC"
-require_positive_int "STOP_RECOVERY_WAIT" "$STOP_RECOVERY_WAIT"
+require_bounded_int "STOP_TIMEOUT_SEC" "$STOP_TIMEOUT_SEC" "$MAX_STOP_TIMEOUT_SEC"
+require_bounded_int "STOP_RECOVERY_WAIT" "$STOP_RECOVERY_WAIT" "$MAX_STOP_RECOVERY_WAIT"
 if [ -z "${STOP_SETTLE_WAIT+x}" ]; then
   STOP_SETTLE_WAIT="$(( STOP_TIMEOUT_SEC + 5 ))"
 fi
-require_positive_int "STOP_SETTLE_WAIT" "$STOP_SETTLE_WAIT"
+require_bounded_int "STOP_SETTLE_WAIT" "$STOP_SETTLE_WAIT" "$MAX_STOP_SETTLE_WAIT"
 
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 DEST="${BACKUP_DIR}/${STAMP}"
