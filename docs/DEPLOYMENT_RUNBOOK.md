@@ -72,7 +72,7 @@ PORT=8888
 ```
 
 > **Important (P4-03 — `HOST` binding inside Docker):**  
-> Inside the container, `HOST` **must** be `0.0.0.0` so both `cryptoarb2-caddy-1` (`cryptoarb2-app-1:8888`) and Docker port forwarding can reach the server. Setting `HOST=127.0.0.1` inside the container blocks Caddy and host loopback forwarding (`deploy_vps.sh` refuses `127.0.0.1`/`localhost`/`::1` unless `ALLOW_LOOPBACK_HOST=1`). Restrict external exposure at the **Docker Compose** layer instead:
+> Inside the container, `HOST` **must** be explicitly set to `0.0.0.0` so both `cryptoarb2-caddy-1` (`cryptoarb2-app-1:8888`) and Docker port forwarding can reach the server. Setting `HOST=127.0.0.1` — or leaving `HOST` unset (since `server.py` defaults to `127.0.0.1`) — blocks Caddy and host loopback forwarding; `deploy_vps.sh` refuses empty, `127.0.0.1`, `localhost`, and `::1` unless `ALLOW_LOOPBACK_HOST=1`. Restrict external exposure at the **Docker Compose** layer instead:
 > ```yaml
 > ports:
 >   - "127.0.0.1:8888:8888"   # loopback only — OR omit ports: completely for internal-only

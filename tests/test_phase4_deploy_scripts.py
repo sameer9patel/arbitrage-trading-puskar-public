@@ -58,12 +58,16 @@ def _install_mock_docker_and_curl(
     *,
     prev_image_id: str = "sha256:1111111111111111111111111111111111111111111111111111111111111111",
     prev_image_ref: str = "cryptoarb2-app:latest",
+    compose_service_image: str = "",
     caddy_running: bool = True,
     caddy_token: str = "",
     fail_post_health: bool = False,
+    fail_compose_build: bool = False,
+    health_404: bool = False,
     host_curl_ok: bool = True,
     fail_tar: bool = False,
     fail_docker_start: bool = False,
+    sleep_run_sec: float = 0.0,
 ) -> tuple[Path, Path]:
     mock_bin = tmp_path / "mock_bin"
     mock_bin.mkdir(exist_ok=True)
@@ -75,16 +79,20 @@ def _install_mock_docker_and_curl(
         "health_calls": 0,
         "tar_failed": fail_tar,
         "fail_post_health": fail_post_health,
+        "fail_compose_build": fail_compose_build,
+        "health_404": health_404,
+        "compose_service_image": compose_service_image,
         "caddy_token": caddy_token,
         "caddy_running": caddy_running,
         "prev_image_id": prev_image_id,
         "prev_image_ref": prev_image_ref,
         "fail_docker_start": fail_docker_start,
         "host_curl_ok": host_curl_ok,
+        "sleep_run_sec": sleep_run_sec,
     }), encoding="utf-8")
 
     _write_exec(mock_bin / "docker", f"""#!/usr/bin/env python3
-import hashlib, io, json, os, sys, tarfile
+import hashlib, io, json, os, sys, tarfile, time
 
 LOG = {str(log_file)!r}
 STATE = {str(state_file)!r}
@@ -103,9 +111,17 @@ if args[:2] == ["compose", "-p"]:
         print("app")
         print("caddy")
         sys.exit(0)
+    if "config" in args and "--format" in args:
+        img = st["compose_service_image"]
+        svc = {{"image": img}} if img else {{}}
+        print(json.dumps({{"services": {{"app": svc}}}}))
+        sys.exit(0)
     if "config" in args and "--quiet" in args:
         sys.exit(0)
     if "up" in args:
+        if st["fail_compose_build"] and "--build" in args:
+            sys.stderr.write("simulated compose build failure\\n")
+            sys.exit(1)
         sys.exit(0)
     sys.exit(0)
 
@@ -123,6 +139,13 @@ if args[0] == "image" and args[1] == "inspect":
     sys.exit(0)
 
 if args[0] == "tag":
+    target = args[2] if len(args) > 2 else ""
+    if "@" in target or target.lower().startswith("sha256:"):
+        sys.stderr.write(f"refusing to create invalid tag: {{target}}\\n")
+        sys.exit(1)
+    sys.exit(0)
+
+if args[0] == "rm":
     sys.exit(0)
 
 if args[0] == "inspect":
@@ -156,6 +179,8 @@ if args[0] == "start":
     sys.exit(0)
 
 if args[0] == "run":
+    if st["sleep_run_sec"] > 0:
+        time.sleep(st["sleep_run_sec"])
     if st["tar_failed"]:
         sys.stderr.write("simulated tar failure\\n")
         sys.exit(1)
@@ -195,6 +220,10 @@ if args[0] == "exec":
         url = args[-3]
         send_auth = args[-1]
         if url.endswith("/api/health"):
+            if st["health_404"]:
+                print("Not Found")
+                print("404")
+                sys.exit(0)
             st["health_calls"] += 1
             save()
             if st["fail_post_health"] and st["health_calls"] == 1:
@@ -260,13 +289,16 @@ def emit(body, code):
         sys.stdout.write(body)
 
 if url.endswith("/api/health"):
-    st["health_calls"] += 1
-    with open(STATE, "w", encoding="utf-8") as f:
-        json.dump(st, f)
-    if st["fail_post_health"] and st["health_calls"] <= 2:
-        emit(json.dumps({{"status": "ok", "mode": "PAPER", "is_live": True, "paper_only_lock": False}}), 200)
+    if st["health_404"]:
+        emit("Not Found", 404)
     else:
-        emit(json.dumps({{"status": "ok", "mode": "PAPER", "is_live": False, "paper_only_lock": True}}), 200)
+        st["health_calls"] += 1
+        with open(STATE, "w", encoding="utf-8") as f:
+            json.dump(st, f)
+        if st["fail_post_health"] and st["health_calls"] <= 2:
+            emit(json.dumps({{"status": "ok", "mode": "PAPER", "is_live": True, "paper_only_lock": False}}), 200)
+        else:
+            emit(json.dumps({{"status": "ok", "mode": "PAPER", "is_live": False, "paper_only_lock": True}}), 200)
 elif url.endswith("/api/config"):
     if has_header_stdin:
         emit(json.dumps({{"live_trading_enabled": False, "paper_only_lock": True, "trading_mode": "PAPER"}}), 200)
@@ -429,12 +461,22 @@ exit 1
         cur_script = work / "deploy" / "scripts" / "deploy_vps.sh"
         cur_script.parent.mkdir(parents=True)
         _write_exec(cur_script, f"""#!/usr/bin/env bash
-echo "ROLLBACK_ONLY=${{ROLLBACK_ONLY:-0}} ROLLBACK_IMAGE_ID=${{ROLLBACK_IMAGE_ID:-UNSET}}" >> {str(rb_log)!r}
+echo "ROLLBACK_ONLY=${{ROLLBACK_ONLY:-0}} ROLLBACK_IMAGE_ID=${{ROLLBACK_IMAGE_ID:-UNSET}} ROLLBACK_TARGET_SHA=${{ROLLBACK_TARGET_SHA:-UNSET}} CHECK_CADDY_ENV=${{CHECK_CADDY_ENV:-UNSET}}" >> {str(rb_log)!r}
 exit 0
 """)
         subprocess.run(["git", "-C", str(work), "add", "."], check=True)
         subprocess.run(["git", "-C", str(work), "commit", "-m", "current"], check=True, capture_output=True)
         subprocess.run(["git", "-C", str(work), "push", "origin", "HEAD:main"], check=True, capture_output=True)
+
+        backups = tmp_path / "backups"
+        backups.mkdir()
+        (backups / "LAST_GOOD_IMAGE").write_text(
+            f"image_id=sha256:9999999999999999999999999999999999999999999999999999999999999999\n"
+            f"image_ref=cryptoarb2-app:latest\n"
+            f"rollback_target_ref=cryptoarb2-app:latest\n"
+            f"git_sha={legacy_sha}\n",
+            encoding="utf-8",
+        )
 
         mock_bin, _ = _install_mock_docker_and_curl(tmp_path)
         env = os.environ.copy()
@@ -444,6 +486,8 @@ exit 0
             "DEPLOY_DIR": str(work),
             "DEPLOY_REF": legacy_sha,
             "DEPLOY_SCRIPT": "deploy/scripts/deploy_vps.sh",
+            "BACKUP_DIR": str(backups),
+            "CHECK_CADDY_ENV": "1",
             "HEALTH_URL": "http://127.0.0.1:8888/api/health",
             "HEALTH_TIMEOUT": "2",
             "HEALTH_INTERVAL": "1",
@@ -454,6 +498,8 @@ exit 0
         logged = rb_log.read_text(encoding="utf-8")
         assert "ROLLBACK_ONLY=1" in logged
         assert "ROLLBACK_IMAGE_ID=UNSET" in logged
+        assert f"ROLLBACK_TARGET_SHA={legacy_sha}" in logged
+        assert "CHECK_CADDY_ENV=1" in logged
 
     # ---- P4-02: Actual Docker image capture & rollback ----
     def test_p4_02_deploy_captures_image_and_auto_rolls_back_on_failure(self, tmp_path):
@@ -704,3 +750,209 @@ exit 0
         assert "docker_exec_stdin_len=0" in calls
         assert f"docker_exec_stdin_len={len(tok)}" in calls
         assert tok not in calls
+
+    # ---- Independent Final Audit Regressions (6 defects) ----
+    @pytest.mark.parametrize("sig_num,expected_rc", [
+        (2, 130),   # SIGINT
+        (15, 143),  # SIGTERM
+    ])
+    def test_audit_backup_signal_trap_exits_nonzero_and_restarts_app(self, tmp_path, sig_num, expected_rc):
+        import time
+
+        compose, env_file, _ = _make_valid_env(tmp_path)
+        mock_bin, log_file = _install_mock_docker_and_curl(tmp_path, sleep_run_sec=10.0)
+        env = _base_deploy_env(tmp_path, compose, env_file, mock_bin)
+        env["BACKUP_STOP_APP"] = "1"
+        proc = subprocess.Popen(
+            ["bash", str(BACKUP_SCRIPT)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(100):
+            if log_file.exists() and "docker run" in log_file.read_text(encoding="utf-8"):
+                break
+            time.sleep(0.05)
+        start_t = time.monotonic()
+        proc.send_signal(sig_num)
+        out, err = proc.communicate(timeout=5)
+        elapsed = time.monotonic() - start_t
+        assert elapsed < 4.0, f"Trap did not interrupt promptly (took {elapsed:.2f}s)"
+        assert proc.returncode == expected_rc, f"Expected rc={expected_rc}, got {proc.returncode}: {out}\n{err}"
+        assert "Restarted cryptoarb2-app-1 (state=running)" in (out + err)
+        assert not (tmp_path / "backups" / "LATEST").exists()
+        calls = log_file.read_text(encoding="utf-8")
+        assert "docker stop --time 20 cryptoarb2-app-1" in calls
+        assert "docker rm -f cryptoarb2-backup-" in calls
+        assert "docker start cryptoarb2-app-1" in calls
+
+    @pytest.mark.parametrize("meta_mode", ["missing", "empty_sha", "wrong_sha"])
+    def test_audit_rollback_mode_fails_closed_on_sha_mismatch(self, tmp_path, meta_mode):
+        origin = tmp_path / "origin.git"
+        work = tmp_path / "work"
+        subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+        subprocess.run(["git", "clone", str(origin), str(work)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(work), "config", "user.email", "ci@example.com"], check=True)
+        subprocess.run(["git", "-C", str(work), "config", "user.name", "CI"], check=True)
+        (work / "README.md").write_text("legacy\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(work), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(work), "commit", "-m", "legacy"], check=True, capture_output=True)
+        legacy_sha = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True).strip()
+        subprocess.run(["git", "-C", str(work), "push", "origin", "HEAD:main"], check=True, capture_output=True)
+
+        cur_script = work / "deploy" / "scripts" / "deploy_vps.sh"
+        cur_script.parent.mkdir(parents=True)
+        _write_exec(cur_script, "#!/usr/bin/env bash\n# ROLLBACK_ONLY\nexit 0\n")
+        subprocess.run(["git", "-C", str(work), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(work), "commit", "-m", "current"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(work), "push", "origin", "HEAD:main"], check=True, capture_output=True)
+
+        backups = tmp_path / "backups"
+        backups.mkdir()
+        if meta_mode == "empty_sha":
+            (backups / "LAST_GOOD_IMAGE").write_text("image_id=sha256:9999\ngit_sha=\n", encoding="utf-8")
+        elif meta_mode == "wrong_sha":
+            (backups / "LAST_GOOD_IMAGE").write_text("image_id=sha256:9999\ngit_sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n", encoding="utf-8")
+
+        mock_bin, _ = _install_mock_docker_and_curl(tmp_path)
+        env = os.environ.copy()
+        env["PATH"] = f"{mock_bin}:{env['PATH']}"
+        env["HOME"] = str(tmp_path / "home")
+        env.update({
+            "DEPLOY_DIR": str(work),
+            "DEPLOY_REF": legacy_sha,
+            "DEPLOY_SCRIPT": "deploy/scripts/deploy_vps.sh",
+            "BACKUP_DIR": str(backups),
+            "HEALTH_URL": "http://127.0.0.1:8888/api/health",
+            "HEALTH_TIMEOUT": "2",
+            "HEALTH_INTERVAL": "1",
+            "ROLLBACK_MODE": "1",
+        })
+        res = subprocess.run(["bash", str(REMOTE_SCRIPT)], env=env, capture_output=True, text=True)
+        assert res.returncode == 2
+        assert "does not exactly match target SHA" in (res.stdout + res.stderr)
+        assert "DEPLOY OK" not in (res.stdout + res.stderr)
+        assert not (tmp_path / "home" / ".akp-deploy-state" / "work.last").exists()
+
+    def test_audit_deploy_rollback_only_rejects_mismatched_target_sha(self, tmp_path):
+        compose, env_file, tok = _make_valid_env(tmp_path)
+        mock_bin, log_file = _install_mock_docker_and_curl(tmp_path, caddy_token=tok)
+        backups = tmp_path / "backups"
+        backups.mkdir()
+        (backups / "LAST_GOOD_IMAGE").write_text(
+            "image_id=sha256:2222222222222222222222222222222222222222222222222222222222222222\n"
+            "image_ref=cryptoarb2-app:latest\n"
+            "rollback_target_ref=cryptoarb2-app:latest\n"
+            "git_sha=1111111111111111111111111111111111111111\n",
+            encoding="utf-8",
+        )
+        env = _base_deploy_env(tmp_path, compose, env_file, mock_bin)
+        env["ROLLBACK_ONLY"] = "1"
+        env["ROLLBACK_TARGET_SHA"] = "2222222222222222222222222222222222222222"
+        res = subprocess.run(["bash", str(DEPLOY_SCRIPT)], env=env, capture_output=True, text=True)
+        assert res.returncode == 2
+        assert "does not match requested ROLLBACK_TARGET_SHA" in (res.stdout + res.stderr)
+        calls = log_file.read_text(encoding="utf-8")
+        assert "docker tag" not in calls
+        assert "up -d" not in calls
+
+    def test_audit_deploy_records_git_sha_and_rolls_back_on_build_failure(self, tmp_path):
+        compose, env_file, tok = _make_valid_env(tmp_path)
+        expected_sha = "439638b4fa8edd5fd7f26d10013bb0bb9093cad8"
+        mock_bin, log_file = _install_mock_docker_and_curl(
+            tmp_path, caddy_token=tok, fail_compose_build=True
+        )
+        env = _base_deploy_env(tmp_path, compose, env_file, mock_bin)
+        env["PREV_GIT_SHA"] = expected_sha
+        res = subprocess.run(["bash", str(DEPLOY_SCRIPT)], env=env, capture_output=True, text=True)
+        assert res.returncode == 1, res.stdout + res.stderr
+        assert "ROLLED BACK" in (res.stdout + res.stderr)
+        meta = (tmp_path / "backups" / "LAST_GOOD_IMAGE").read_text(encoding="utf-8")
+        assert f"git_sha={expected_sha}" in meta
+        assert "rollback_target_ref=cryptoarb2-app:latest" in meta
+        calls = log_file.read_text(encoding="utf-8")
+        assert "up -d --build --no-deps app" in calls
+        assert "up -d --no-build --no-deps --force-recreate app" in calls
+
+    @pytest.mark.parametrize("raw_ref", [
+        "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "cryptoarb2-app@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    ])
+    def test_audit_deploy_handles_digest_and_id_refs_with_taggable_compose_image(self, tmp_path, raw_ref):
+        compose, env_file, tok = _make_valid_env(tmp_path)
+        mock_bin, log_file = _install_mock_docker_and_curl(
+            tmp_path,
+            prev_image_ref=raw_ref,
+            compose_service_image="cryptoarb2-app:latest",
+            caddy_token=tok,
+            fail_compose_build=True,
+        )
+        env = _base_deploy_env(tmp_path, compose, env_file, mock_bin)
+        env["PREV_GIT_SHA"] = "439638b4fa8edd5fd7f26d10013bb0bb9093cad8"
+        res = subprocess.run(["bash", str(DEPLOY_SCRIPT)], env=env, capture_output=True, text=True)
+        assert res.returncode == 1, res.stdout + res.stderr
+        calls = log_file.read_text(encoding="utf-8")
+        for line in calls.splitlines():
+            if line.startswith("docker tag "):
+                target = line.split()[3]
+                assert "@" not in target
+                assert not target.lower().startswith("sha256:")
+        assert "cryptoarb2-app:latest" in calls
+
+    def test_audit_deploy_refuses_digest_pinned_compose_image_preflight(self, tmp_path):
+        digest_ref = "cryptoarb2-app@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+        compose, env_file, tok = _make_valid_env(tmp_path)
+        mock_bin, log_file = _install_mock_docker_and_curl(
+            tmp_path,
+            prev_image_ref=digest_ref,
+            compose_service_image=digest_ref,
+            caddy_token=tok,
+        )
+        env = _base_deploy_env(tmp_path, compose, env_file, mock_bin)
+        res = subprocess.run(["bash", str(DEPLOY_SCRIPT)], env=env, capture_output=True, text=True)
+        assert res.returncode != 0
+        assert "digest-pinned/non-taggable" in (res.stdout + res.stderr)
+        calls = log_file.read_text(encoding="utf-8")
+        assert "up -d" not in calls
+
+    @pytest.mark.parametrize("target_sha,allow_legacy,expected_rc,expected_substr", [
+        ("439638b4fa8edd5fd7f26d10013bb0bb9093cad8", "1", 2, "ALLOW_LEGACY_ROLLBACK=1 ignored"),
+        ("21ddbb591caa206ff57f82bcba7322b63dff8d2b", "0", 2, "ROLLBACK FAILED"),
+        ("21ddbb591caa206ff57f82bcba7322b63dff8d2b", "1", 0, "Legacy /api/health fallback enabled"),
+    ])
+    def test_audit_legacy_health_bypass_restricted_to_21ddbb5(
+        self, tmp_path, target_sha, allow_legacy, expected_rc, expected_substr
+    ):
+        compose, env_file, tok = _make_valid_env(tmp_path)
+        mock_bin, _ = _install_mock_docker_and_curl(tmp_path, caddy_token=tok, health_404=True)
+        backups = tmp_path / "backups"
+        backups.mkdir()
+        (backups / "LAST_GOOD_IMAGE").write_text(
+            f"image_id=sha256:2222222222222222222222222222222222222222222222222222222222222222\n"
+            f"image_ref=cryptoarb2-app:latest\n"
+            f"rollback_target_ref=cryptoarb2-app:latest\n"
+            f"git_sha={target_sha}\n",
+            encoding="utf-8",
+        )
+        env = _base_deploy_env(tmp_path, compose, env_file, mock_bin)
+        env["ROLLBACK_ONLY"] = "1"
+        env["ROLLBACK_TARGET_SHA"] = target_sha
+        env["ALLOW_LEGACY_ROLLBACK"] = allow_legacy
+        res = subprocess.run(["bash", str(DEPLOY_SCRIPT)], env=env, capture_output=True, text=True)
+        assert res.returncode == expected_rc, f"Got {res.returncode}: {res.stdout}\n{res.stderr}"
+        assert expected_substr in (res.stdout + res.stderr)
+
+    def test_audit_unset_host_rejected_in_docker_mode(self, tmp_path):
+        compose = tmp_path / "docker-compose.yml"
+        compose.write_text("services:\n  app:\n    image: example\n", encoding="utf-8")
+        env_file = tmp_path / ".env"
+        tok = "j" * 40
+        env_file.write_text(f"LIVE_TRADING_ENABLED=false\nPUSHKAR_API_TOKEN={tok}\n", encoding="utf-8")
+        env = _base_deploy_env(tmp_path, compose, env_file)
+        res = subprocess.run(["bash", str(DEPLOY_SCRIPT)], env=env, capture_output=True, text=True)
+        assert res.returncode != 0
+        out = res.stdout + res.stderr
+        assert "HOST=''" in out
+        assert "HOST=0.0.0.0" in out
+        assert tok not in out

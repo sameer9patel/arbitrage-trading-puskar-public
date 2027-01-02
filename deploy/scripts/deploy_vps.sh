@@ -40,11 +40,17 @@ CHECK_TRANSPORT="${CHECK_TRANSPORT:-auto}"     # auto | host | docker
 CHECK_CADDY_ENV="${CHECK_CADDY_ENV:-auto}"     # auto | 1 | 0
 ALLOW_LOOPBACK_HOST="${ALLOW_LOOPBACK_HOST:-0}"
 ROLLBACK_ONLY="${ROLLBACK_ONLY:-0}"
+APPROVED_LEGACY_SHA="21ddbb591caa206ff57f82bcba7322b63dff8d2b"
+ALLOW_LEGACY_ROLLBACK="${ALLOW_LEGACY_ROLLBACK:-0}"
+ROLLBACK_TARGET_SHA="${ROLLBACK_TARGET_SHA:-}"
+PREV_GIT_SHA="${PREV_GIT_SHA:-}"
 # Internal flag used by trap to avoid recursive rollback
 IN_ROLLBACK=0
 DEPLOY_MUTATED=0
 PREV_IMAGE_ID=""
 PREV_IMAGE_REF=""
+ROLLBACK_TARGET_REF=""
+PREV_IMAGE_GIT_SHA=""
 ROLLBACK_TAG=""
 ACTIVE_TRANSPORT=""
 
@@ -154,10 +160,46 @@ validate_host_binding() {
     return 0
   fi
   case "$lowered" in
-    "127.0.0.1"|"localhost"|"::1")
-      die "HOST=${raw} in ${ENV_FILE} binds loopback inside the container, blocking Caddy (cryptoarb2-caddy-1 -> ${APP_CONTAINER}:${APP_PORT}) and host port forwarding. Set HOST=0.0.0.0 in ${ENV_FILE} and keep compose ports restricted to '127.0.0.1:${APP_PORT}:${APP_PORT}' (or internal-only). Override with ALLOW_LOOPBACK_HOST=1 only if intentional."
+    ""|"127.0.0.1"|"localhost"|"::1")
+      die "HOST='${raw}' (empty or loopback) in ${ENV_FILE} binds 127.0.0.1 inside the container (server.py defaults unset HOST to 127.0.0.1), blocking Caddy (cryptoarb2-caddy-1 -> ${APP_CONTAINER}:${APP_PORT}) and host port forwarding. Set HOST=0.0.0.0 in ${ENV_FILE} and keep compose ports restricted to '127.0.0.1:${APP_PORT}:${APP_PORT}' (or internal-only). Override with ALLOW_LOOPBACK_HOST=1 only if intentional."
       ;;
   esac
+}
+
+is_taggable_image_ref() {
+  local ref="$1" lowered
+  [ -n "$ref" ] || return 1
+  # Disallow whitespace and digest references (repo@sha256:...)
+  case "$ref" in
+    *@*|*[[:space:]]*) return 1 ;;
+  esac
+  # Disallow bare image IDs / digest-algorithm names (sha256:...)
+  lowered="$(printf '%s' "$ref" | tr '[:upper:]' '[:lower:]')"
+  case "$lowered" in
+    sha256:*|sha512:*) return 1 ;;
+  esac
+  return 0
+}
+
+is_approved_legacy_sha() {
+  local sha
+  sha="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+  [ "$sha" = "$APPROVED_LEGACY_SHA" ] || [ "$sha" = "21ddbb5" ]
+}
+
+resolve_compose_service_image() {
+  local cfg_json
+  cfg_json="$(docker compose -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" config --format json 2>/dev/null || true)"
+  [ -n "$cfg_json" ] || return 0
+  python3 - "$cfg_json" "$APP_SERVICE" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    data = json.loads(sys.argv[1])
+    img = (data.get("services") or {}).get(sys.argv[2], {}).get("image") or ""
+    print(img, end="")
+except Exception:
+    pass
+PY
 }
 
 # Print "<code>\n<body>" using either host loopback curl or docker exec python.
@@ -289,10 +331,39 @@ capture_previous_image() {
   fi
   PREV_IMAGE_ID="$(docker inspect --format '{{.Image}}' "$APP_CONTAINER")"
   PREV_IMAGE_REF="$(docker inspect --format '{{.Config.Image}}' "$APP_CONTAINER")"
+
+  # Capture exact Git SHA associated with the running image before rebuild
+  if [ -n "$PREV_GIT_SHA" ]; then
+    PREV_IMAGE_GIT_SHA="$PREV_GIT_SHA"
+  elif [ -d "${DEPLOY_DIR}/.git" ] && command -v git >/dev/null 2>&1; then
+    PREV_IMAGE_GIT_SHA="$(git -C "$DEPLOY_DIR" -c safe.directory="$DEPLOY_DIR" rev-parse HEAD 2>/dev/null || true)"
+  else
+    PREV_IMAGE_GIT_SHA=""
+  fi
+
+  # Determine a guaranteed taggable target ref (never pass sha256:... or repo@sha256:... to docker tag)
+  if is_taggable_image_ref "$PREV_IMAGE_REF"; then
+    ROLLBACK_TARGET_REF="$PREV_IMAGE_REF"
+  else
+    local compose_img
+    compose_img="$(resolve_compose_service_image)"
+    if [ -n "$compose_img" ]; then
+      if is_taggable_image_ref "$compose_img"; then
+        ROLLBACK_TARGET_REF="$compose_img"
+        log "NOTE: Running container uses non-taggable ref '${PREV_IMAGE_REF}'; using compose service image '${ROLLBACK_TARGET_REF}' for rollback re-tagging."
+      else
+        die "Running container uses non-taggable ref '${PREV_IMAGE_REF}' AND compose service '${APP_SERVICE}' image '${compose_img}' is digest-pinned/non-taggable. Refusing to deploy without a safe image rollback target."
+      fi
+    else
+      ROLLBACK_TARGET_REF="${COMPOSE_PROJECT}-${APP_SERVICE}:latest"
+      log "NOTE: Running container uses non-taggable ref '${PREV_IMAGE_REF}'; using default compose tag '${ROLLBACK_TARGET_REF}' for rollback re-tagging."
+    fi
+  fi
+
   local stamp base_repo
   stamp="$(date -u +%Y%m%dT%H%M%SZ)"
   # Strip digest, then strip :tag only if no '/' follows the last ':' (preserves registry:port/repo)
-  base_repo="${PREV_IMAGE_REF%@*}"
+  base_repo="${ROLLBACK_TARGET_REF%@*}"
   if [[ "$base_repo" == *:* ]] && [[ "${base_repo##*:}" != */* ]]; then
     base_repo="${base_repo%:*}"
   fi
@@ -301,7 +372,7 @@ capture_previous_image() {
   fi
   ROLLBACK_TAG="${base_repo}:rollback-${stamp}"
   docker tag "$PREV_IMAGE_ID" "$ROLLBACK_TAG"
-  log "Tagged previous running image ${PREV_IMAGE_ID} -> ${ROLLBACK_TAG} (active ref: ${PREV_IMAGE_REF})"
+  log "Tagged previous running image ${PREV_IMAGE_ID} -> ${ROLLBACK_TAG} (target ref: ${ROLLBACK_TARGET_REF}, git_sha: ${PREV_IMAGE_GIT_SHA:-unknown})"
 
   if [ -n "$ROLLBACK_META_FILE" ]; then
     local meta_dir
@@ -310,7 +381,9 @@ capture_previous_image() {
       cat > "$ROLLBACK_META_FILE" <<EOF
 image_id=${PREV_IMAGE_ID}
 image_ref=${PREV_IMAGE_REF}
+rollback_target_ref=${ROLLBACK_TARGET_REF}
 rollback_tag=${ROLLBACK_TAG}
+git_sha=${PREV_IMAGE_GIT_SHA}
 captured_at=${stamp}
 EOF
       chmod 600 "$ROLLBACK_META_FILE"
@@ -322,26 +395,54 @@ EOF
 }
 
 load_saved_rollback_image() {
-  if [ -n "$PREV_IMAGE_ID" ] && [ -n "$PREV_IMAGE_REF" ]; then
-    return 0
-  fi
-  if [ -n "${ROLLBACK_IMAGE_ID:-}" ]; then
-    PREV_IMAGE_ID="$ROLLBACK_IMAGE_ID"
-    PREV_IMAGE_REF="${ROLLBACK_IMAGE_REF:-${COMPOSE_PROJECT}-${APP_SERVICE}:latest}"
-    ROLLBACK_TAG="${ROLLBACK_IMAGE_TAG:-}"
-    return 0
-  fi
-  if [ -f "$ROLLBACK_META_FILE" ]; then
-    local meta_json
-    meta_json="$(parse_env_json "$ROLLBACK_META_FILE")"
-    PREV_IMAGE_ID="$(get_env_field "$meta_json" "image_id")"
-    PREV_IMAGE_REF="$(get_env_field "$meta_json" "image_ref")"
-    ROLLBACK_TAG="$(get_env_field "$meta_json" "rollback_tag")"
-    if [ -n "$PREV_IMAGE_ID" ] && [ -n "$PREV_IMAGE_REF" ]; then
-      return 0
+  if [ -z "$PREV_IMAGE_ID" ]; then
+    if [ -n "${ROLLBACK_IMAGE_ID:-}" ]; then
+      PREV_IMAGE_ID="$ROLLBACK_IMAGE_ID"
+      PREV_IMAGE_REF="${ROLLBACK_IMAGE_REF:-${COMPOSE_PROJECT}-${APP_SERVICE}:latest}"
+      ROLLBACK_TARGET_REF="${ROLLBACK_TARGET_REF:-$PREV_IMAGE_REF}"
+      ROLLBACK_TAG="${ROLLBACK_IMAGE_TAG:-}"
+      PREV_IMAGE_GIT_SHA="${PREV_GIT_SHA:-}"
+    elif [ -f "$ROLLBACK_META_FILE" ]; then
+      local meta_json
+      meta_json="$(parse_env_json "$ROLLBACK_META_FILE")"
+      PREV_IMAGE_ID="$(get_env_field "$meta_json" "image_id")"
+      PREV_IMAGE_REF="$(get_env_field "$meta_json" "image_ref")"
+      ROLLBACK_TARGET_REF="$(get_env_field "$meta_json" "rollback_target_ref")"
+      ROLLBACK_TAG="$(get_env_field "$meta_json" "rollback_tag")"
+      PREV_IMAGE_GIT_SHA="$(get_env_field "$meta_json" "git_sha")"
+    else
+      return 1
     fi
   fi
-  return 1
+
+  if [ -z "$PREV_IMAGE_ID" ]; then
+    return 1
+  fi
+
+  # In ROLLBACK_ONLY=1 with ROLLBACK_TARGET_SHA set, require exact Git SHA match
+  if [ "$ROLLBACK_ONLY" = "1" ] && [ -n "$ROLLBACK_TARGET_SHA" ]; then
+    if [ -z "$PREV_IMAGE_GIT_SHA" ] || [ "$PREV_IMAGE_GIT_SHA" != "$ROLLBACK_TARGET_SHA" ]; then
+      log "CRITICAL: Saved image git_sha ('${PREV_IMAGE_GIT_SHA:-missing}') does not match requested ROLLBACK_TARGET_SHA ('${ROLLBACK_TARGET_SHA}'). Refusing mismatched rollback."
+      return 1
+    fi
+  fi
+
+  if [ -z "$ROLLBACK_TARGET_REF" ]; then
+    ROLLBACK_TARGET_REF="$PREV_IMAGE_REF"
+  fi
+  if ! is_taggable_image_ref "$ROLLBACK_TARGET_REF"; then
+    local compose_img
+    compose_img="$(resolve_compose_service_image)"
+    if [ -n "$compose_img" ] && is_taggable_image_ref "$compose_img"; then
+      ROLLBACK_TARGET_REF="$compose_img"
+    elif [ -z "$compose_img" ]; then
+      ROLLBACK_TARGET_REF="${COMPOSE_PROJECT}-${APP_SERVICE}:latest"
+    else
+      log "CRITICAL: Rollback target ref '${ROLLBACK_TARGET_REF}' (and compose image '${compose_img}') is non-taggable/digest-pinned."
+      return 1
+    fi
+  fi
+  return 0
 }
 
 verify_runtime_post_checks() {
@@ -460,8 +561,8 @@ restore_previous_image() {
     fi
   fi
 
-  log "Restoring previous Docker image ${source_ref} -> ${PREV_IMAGE_REF} (no rebuild, --no-deps)"
-  docker tag "$source_ref" "$PREV_IMAGE_REF"
+  log "Restoring previous Docker image ${source_ref} -> ${ROLLBACK_TARGET_REF} (no rebuild, --no-deps)"
+  docker tag "$source_ref" "$ROLLBACK_TARGET_REF"
   docker compose -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" \
     up -d --no-build --no-deps --force-recreate "$APP_SERVICE"
 
@@ -469,7 +570,16 @@ restore_previous_image() {
     log "SKIP_POST_CHECKS=1; skipped post-rollback HTTP verification."
     return 0
   fi
-  verify_runtime_post_checks 1
+
+  local effective_target_sha="${ROLLBACK_TARGET_SHA:-$PREV_IMAGE_GIT_SHA}"
+  local allow_legacy=0
+  if [ "$ALLOW_LEGACY_ROLLBACK" = "1" ] && is_approved_legacy_sha "$effective_target_sha"; then
+    allow_legacy=1
+    log "WARNING: Legacy /api/health fallback enabled for approved pre-security commit ${effective_target_sha}."
+  elif [ "$ALLOW_LEGACY_ROLLBACK" = "1" ]; then
+    log "NOTE: ALLOW_LEGACY_ROLLBACK=1 ignored because target SHA '${effective_target_sha:-unknown}' is not the approved pre-security commit (${APPROVED_LEGACY_SHA}). Enforcing full PR #5 security checks."
+  fi
+  verify_runtime_post_checks "$allow_legacy"
 }
 
 on_exit_rollback() {

@@ -14,15 +14,15 @@
 
 Both automated and manual deploys capture the exact running Docker image **before** rebuilding:
 
-1. **`deploy_vps.sh` (P4-02):** Tags the previously running container image as `<repo>:rollback-<stamp>` and writes `/docker/backups/cryptoarb2/LAST_GOOD_IMAGE`. If build, startup, or post-deploy verification fails, its `EXIT` trap automatically restores that exact image with `docker compose up -d --no-build --no-deps --force-recreate` (no rebuild required).
+1. **`deploy_vps.sh` (P4-02):** Tags the previously running container image as `<repo>:rollback-<stamp>` (resolving a taggable ref safely even if `.Config.Image` is `sha256:...` or `repo@sha256:...`) and writes `/docker/backups/cryptoarb2/LAST_GOOD_IMAGE` including `git_sha` and `rollback_target_ref`. If build, startup, or post-deploy verification fails, its `EXIT` trap automatically restores that exact image with `docker compose up -d --no-build --no-deps --force-recreate` (no rebuild required).
 2. **`akp_remote_deploy.sh` (P4-01):** Stages a copy of `deploy_vps.sh` outside `/docker/cryptoarb2` (`mktemp`, mode `0700`, removed on `EXIT`) and captures the running image metadata **before** `git checkout`. Even when `PREV_SHA` does not contain `deploy/scripts/deploy_vps.sh` (such as `21ddbb5` or `439638b`), automatic rollback checks out `PREV_SHA` and runs the staged script with `ROLLBACK_ONLY=1` so rollback never fails with `DEPLOY_SCRIPT not found`.
 
-When rolling back to a PR #5+ image (`/api/health` returns `200`), all runtime security checks remain enforced (`paper_only_lock: true`, `401` unauth `/api/config`, `403` LIVE switch, Auto-Bot OFF, `/docs` `404`). When rolling back to legacy pre-PR-#5 `21ddbb5` (`/api/health` returns `404`), rollback verifies `GET /` returns `200` and logs a loud warning.
+When rolling back to a PR #5+ image (including `439638b`), **all** runtime security checks remain strictly enforced (`paper_only_lock: true`, `401` unauth `/api/config`, `403` LIVE switch, Auto-Bot OFF, `/docs` `404`). Legacy `/api/health` → `404` fallback is permitted **only** when `ALLOW_LEGACY_ROLLBACK=1` AND the rollback target SHA matches the approved pre-security commit `21ddbb591caa206ff57f82bcba7322b63dff8d2b`.
 
 Exit codes for `akp_remote_deploy.sh` and `deploy_vps.sh`:
 - `0`: deploy (or explicit `ROLLBACK_ONLY=1` rollback) succeeded and passed checks.
 - `1`: deploy failed; previous image/commit restored and healthy.
-- `2`: **manual intervention required** (rollback itself failed, or first deploy had no prior image).
+- `2`: **manual intervention required** (rollback itself failed, `LAST_GOOD_IMAGE` SHA mismatch, digest-pinned non-taggable ref, or first deploy had no prior image).
 
 ---
 
@@ -30,7 +30,7 @@ Exit codes for `akp_remote_deploy.sh` and `deploy_vps.sh`:
 
 ### Option A — Instant Saved-Image Rollback (`ROLLBACK_ONLY=1`, Recommended)
 
-Restores the exact known-good Docker image recorded in `/docker/backups/cryptoarb2/LAST_GOOD_IMAGE` **without rebuilding** and works even if `PREV_SHA` lacks `deploy/scripts/deploy_vps.sh`:
+Restores the exact known-good Docker image recorded in `/docker/backups/cryptoarb2/LAST_GOOD_IMAGE` **without rebuilding** (enforcing exact `git_sha` match when `ROLLBACK_TARGET_SHA` is provided):
 
 ```bash
 DEPLOY_DIR=/docker/cryptoarb2 \
@@ -42,6 +42,7 @@ ENV_FILE=/docker/cryptoarb2/.env \
 BACKUP_DIR=/docker/backups/cryptoarb2 \
 CHECK_TRANSPORT=auto \
 ROLLBACK_ONLY=1 \
+ROLLBACK_TARGET_SHA="<exact-40-char-sha-from-LAST_GOOD_IMAGE>" \
 bash deploy/scripts/deploy_vps.sh
 ```
 
@@ -49,11 +50,11 @@ bash deploy/scripts/deploy_vps.sh
 
 ### Option B — GitHub Actions (`rollback.yml`)
 
-Trigger **Rollback production** workflow with `target_ref` set to the exact previous commit SHA (recorded in `$BACKUP_DIR/<stamp>/prev_git_sha.txt`, e.g., `439638b` or `21ddbb5`). `akp_remote_deploy.sh` handles target commits that lack `deploy_vps.sh` via its staged rollback script.
+Trigger **Rollback production** workflow with `target_ref` set to the exact previous commit SHA (recorded in `$BACKUP_DIR/<stamp>/prev_git_sha.txt`, e.g., `439638b` or `21ddbb5`). When `target_ref` lacks `deploy_vps.sh`, `akp_remote_deploy.sh` requires `LAST_GOOD_IMAGE.git_sha == TARGET_SHA` and fails closed (exit `2`) on any mismatch rather than restoring the wrong image.
 
 ### Option C — Break-Glass Direct Rollback on `srv2268139` (Rebuild Fallback)
 
-Only use if `LAST_GOOD_IMAGE` / `rollback-<stamp>` image is unavailable:
+Only use if `LAST_GOOD_IMAGE` / `rollback-<stamp>` image is unavailable or its `git_sha` does not match the desired commit:
 
 ```bash
 LATEST="$(cat /docker/backups/cryptoarb2/LATEST)"

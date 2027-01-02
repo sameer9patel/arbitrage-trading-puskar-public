@@ -37,14 +37,38 @@ BACKUP_STOP_APP="${BACKUP_STOP_APP:-0}"
 
 APP_STOPPED_BY_BACKUP=0
 QUIESCED="false"
+SNAPSHOT_CONTAINER_NAME="cryptoarb2-backup-$$-$(date -u +%s)"
+SNAPSHOT_PID=""
+TRAP_ACTIVE=0
 
 log() { printf '[backup-vps %s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 die() { log "ERROR: $*"; exit 1; }
 
+stop_snapshot_helper() {
+  if [ -n "$SNAPSHOT_PID" ]; then
+    kill "$SNAPSHOT_PID" >/dev/null 2>&1 || true
+    wait "$SNAPSHOT_PID" >/dev/null 2>&1 || true
+    SNAPSHOT_PID=""
+  fi
+  if [ -n "$SNAPSHOT_CONTAINER_NAME" ] && command -v docker >/dev/null 2>&1; then
+    docker rm -f "$SNAPSHOT_CONTAINER_NAME" >/dev/null 2>&1 || true
+  fi
+}
+
 cleanup_restart_app() {
-  local rc=$?
+  local rc="${1:-$?}"
+  if [ "$TRAP_ACTIVE" = "1" ]; then
+    return
+  fi
+  TRAP_ACTIVE=1
+  trap - EXIT INT TERM
+
+  if [ "$rc" -ge 128 ]; then
+    stop_snapshot_helper
+  fi
+
   if [ "$APP_STOPPED_BY_BACKUP" = "1" ]; then
-    log "Cleanup trap: restarting ${APP_CONTAINER}..."
+    log "Cleanup trap (rc=${rc}): restarting ${APP_CONTAINER}..."
     if docker start "$APP_CONTAINER" >/dev/null 2>&1; then
       # Confirm container transitioned back to running state
       local state
@@ -64,7 +88,19 @@ cleanup_restart_app() {
   exit "$rc"
 }
 
-trap cleanup_restart_app EXIT INT TERM
+on_sigint() {
+  log "Received SIGINT — aborting backup and cleaning up..."
+  cleanup_restart_app 130
+}
+
+on_sigterm() {
+  log "Received SIGTERM — aborting backup and cleaning up..."
+  cleanup_restart_app 143
+}
+
+trap 'cleanup_restart_app $?' EXIT
+trap on_sigint INT
+trap on_sigterm TERM
 
 command -v docker >/dev/null 2>&1 || die "docker is not installed or not on PATH"
 command -v sha256sum >/dev/null 2>&1 || die "sha256sum is required"
@@ -136,18 +172,26 @@ if [ "$BACKUP_STOP_APP" = "1" ] && [ "$APP_WAS_RUNNING" = "1" ]; then
   log "Quiescing ${APP_CONTAINER} briefly for consistent volume snapshot..."
   # Mark before stopping in case SIGTERM/interrupt occurs mid-stop
   APP_STOPPED_BY_BACKUP=1
-  docker stop --time 20 "$APP_CONTAINER" >/dev/null
+  docker stop --time 20 "$APP_CONTAINER" >/dev/null &
+  SNAPSHOT_PID=$!
+  wait "$SNAPSHOT_PID"
+  SNAPSHOT_PID=""
   QUIESCED="true"
   log "${APP_CONTAINER} stopped for consistent backup"
 elif [ "$BACKUP_STOP_APP" = "0" ] && [ "$APP_WAS_RUNNING" = "1" ]; then
   log "WARNING: Hot backup mode (BACKUP_STOP_APP=0). Use BACKUP_STOP_APP=1 for cross-file consistency or pre-PR-#5 snapshots."
 fi
 
-docker run --rm \
+# Run snapshot in background + wait so SIGINT/SIGTERM interrupts promptly
+docker run --rm --name "$SNAPSHOT_CONTAINER_NAME" \
   -v "${DATA_VOLUME}:/src:ro" \
   -v "${DEST}:/dst" \
   "$ALPINE_IMAGE" \
-  tar -czf /dst/app_data.tar.gz -C /src .
+  tar -czf /dst/app_data.tar.gz -C /src . &
+SNAPSHOT_PID=$!
+wait "$SNAPSHOT_PID"
+SNAPSHOT_PID=""
+
 chmod 600 "${DEST}/app_data.tar.gz"
 tar -tzf "${DEST}/app_data.tar.gz" >/dev/null || die "Backup archive verification failed: app_data.tar.gz"
 log "Verified Docker volume snapshot: app_data.tar.gz (quiesced=${QUIESCED})"

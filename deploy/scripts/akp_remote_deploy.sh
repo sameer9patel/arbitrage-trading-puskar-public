@@ -63,6 +63,16 @@ ROLLBACK_MODE="${ROLLBACK_MODE:-0}"
 DEPLOY_PROJECT="${DEPLOY_PROJECT:-$(basename "${DEPLOY_DIR:-project}")}"
 ROLLBACK_META_FILE="${ROLLBACK_META_FILE:-}"
 
+APPROVED_LEGACY_SHA="21ddbb591caa206ff57f82bcba7322b63dff8d2b"
+CHECK_CADDY_ENV="${CHECK_CADDY_ENV:-}"
+COMPOSE_FILE="${COMPOSE_FILE:-}"
+COMPOSE_PROJECT="${COMPOSE_PROJECT:-}"
+APP_SERVICE="${APP_SERVICE:-}"
+CADDY_CONTAINER="${CADDY_CONTAINER:-}"
+ALLOW_LOOPBACK_HOST="${ALLOW_LOOPBACK_HOST:-}"
+ALLOW_LEGACY_ROLLBACK="${ALLOW_LEGACY_ROLLBACK:-0}"
+ROLLBACK_TARGET_SHA="${ROLLBACK_TARGET_SHA:-}"
+
 STATE_DIR="$HOME/.akp-deploy-state"
 STATE_FILE="$STATE_DIR/${DEPLOY_PROJECT}.last"
 HISTORY_FILE="$STATE_DIR/${DEPLOY_PROJECT}.history"
@@ -84,6 +94,18 @@ log() { printf '[akp-deploy %s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 die() { log "ERROR: $*"; exit "${2:-1}"; }
 g() { git -C "$DEPLOY_DIR" -c safe.directory="$DEPLOY_DIR" "$@"; }
 
+is_approved_legacy_sha() {
+  local sha
+  sha="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+  [ "$sha" = "$APPROVED_LEGACY_SHA" ]
+}
+
+read_saved_rollback_sha() {
+  local meta_file="${ROLLBACK_META_FILE:-${BACKUP_DIR:-/docker/backups/cryptoarb2}/LAST_GOOD_IMAGE}"
+  [ -f "$meta_file" ] || return 0
+  awk -F= '/^[[:space:]]*git_sha[[:space:]]*=/{sub(/^[[:space:]]*[^=]+=[[:space:]]*/, ""); sub(/[[:space:]]*$/, ""); print; found=1} END{if (!found) print ""}' "$meta_file" | tail -n 1
+}
+
 run_with_env() {
   local extra_env=()
   if [ -n "$ENV_FILE" ]; then
@@ -93,10 +115,19 @@ run_with_env() {
   fi
   [ -n "$BACKUP_DIR" ] && extra_env+=("BACKUP_DIR=$BACKUP_DIR")
   [ -n "$ROLLBACK_META_FILE" ] && extra_env+=("ROLLBACK_META_FILE=$ROLLBACK_META_FILE")
+  [ -n "$COMPOSE_FILE" ] && extra_env+=("COMPOSE_FILE=$COMPOSE_FILE")
+  [ -n "$COMPOSE_PROJECT" ] && extra_env+=("COMPOSE_PROJECT=$COMPOSE_PROJECT")
+  [ -n "$APP_SERVICE" ] && extra_env+=("APP_SERVICE=$APP_SERVICE")
+  [ -n "$CADDY_CONTAINER" ] && extra_env+=("CADDY_CONTAINER=$CADDY_CONTAINER")
+  [ -n "$CHECK_CADDY_ENV" ] && extra_env+=("CHECK_CADDY_ENV=$CHECK_CADDY_ENV")
+  [ -n "$ALLOW_LOOPBACK_HOST" ] && extra_env+=("ALLOW_LOOPBACK_HOST=$ALLOW_LOOPBACK_HOST")
   if [ "$ROLLBACK_MODE" != "1" ]; then
     [ -n "$CAPTURED_IMAGE_ID" ] && extra_env+=("ROLLBACK_IMAGE_ID=$CAPTURED_IMAGE_ID")
     [ -n "$CAPTURED_IMAGE_REF" ] && extra_env+=("ROLLBACK_IMAGE_REF=$CAPTURED_IMAGE_REF")
+    [ -n "${PREV_SHA:-}" ] && extra_env+=("PREV_GIT_SHA=$PREV_SHA")
   fi
+  [ -n "$ROLLBACK_TARGET_SHA" ] && extra_env+=("ROLLBACK_TARGET_SHA=$ROLLBACK_TARGET_SHA")
+  extra_env+=("ALLOW_LEGACY_ROLLBACK=$ALLOW_LEGACY_ROLLBACK")
   [ -n "$CHECK_TRANSPORT" ] && extra_env+=("CHECK_TRANSPORT=$CHECK_TRANSPORT")
   [ -n "$APP_CONTAINER" ] && extra_env+=("APP_CONTAINER=$APP_CONTAINER")
   [ -n "$APP_PORT" ] && extra_env+=("APP_PORT=$APP_PORT")
@@ -363,11 +394,22 @@ fi
 
 # 6. Run the project deploy script (or staged rollback script when rolling back to a pre-script SHA)
 deploy_rc=0
+target_is_legacy=0
+if is_approved_legacy_sha "$TARGET_SHA"; then
+  target_is_legacy=1
+fi
+
 if [ "$ROLLBACK_MODE" = "1" ] && [ ! -f "$DEPLOY_DIR/$DEPLOY_SCRIPT" ]; then
+  saved_sha="$(read_saved_rollback_sha)"
+  if [ -z "$saved_sha" ] || [ "$saved_sha" != "$TARGET_SHA" ]; then
+    die "ROLLBACK FAILED: LAST_GOOD_IMAGE git_sha ('${saved_sha:-missing}') does not exactly match target SHA '$TARGET_SHA'. Refusing mismatched image rollback — use break-glass rebuild in docs/ROLLBACK.md §2 Option C while keeping Caddy basic_auth and LIVE_TRADING_ENABLED=false." 2
+  fi
   if rb_choice="$(select_rollback_script)"; then
     rb_script="${rb_choice%|*}"
     rb_mode="${rb_choice#*|}"
-    log "Target $TARGET_SHA lacks $DEPLOY_SCRIPT — using staged script ($rb_script, ROLLBACK_ONLY=$rb_mode)"
+    ROLLBACK_TARGET_SHA="$TARGET_SHA"
+    ALLOW_LEGACY_ROLLBACK="$target_is_legacy"
+    log "Target $TARGET_SHA lacks $DEPLOY_SCRIPT — verified LAST_GOOD_IMAGE git_sha match; using staged script ($rb_script, ROLLBACK_ONLY=$rb_mode, legacy_ok=$target_is_legacy)"
     set +e
     run_deploy_script "$rb_script" "$rb_mode"
     deploy_rc=$?
@@ -376,6 +418,13 @@ if [ "$ROLLBACK_MODE" = "1" ] && [ ! -f "$DEPLOY_DIR/$DEPLOY_SCRIPT" ]; then
     die "ROLLBACK FAILED: target $TARGET_SHA lacks $DEPLOY_SCRIPT and no staged rollback script is available." 2
   fi
 else
+  if [ "$ROLLBACK_MODE" = "1" ]; then
+    ROLLBACK_TARGET_SHA="$TARGET_SHA"
+    ALLOW_LEGACY_ROLLBACK="$target_is_legacy"
+  else
+    ROLLBACK_TARGET_SHA=""
+    ALLOW_LEGACY_ROLLBACK=0
+  fi
   log "Running deploy script: $DEPLOY_SCRIPT"
   set +e
   run_deploy_script "$DEPLOY_DIR/$DEPLOY_SCRIPT" 0
@@ -383,7 +432,12 @@ else
   set -e
 fi
 
-if [ "$deploy_rc" -eq 0 ] && health_check "$ROLLBACK_MODE"; then
+post_health_legacy=0
+if [ "$ROLLBACK_MODE" = "1" ] && [ "$target_is_legacy" = "1" ]; then
+  post_health_legacy=1
+fi
+
+if [ "$deploy_rc" -eq 0 ] && health_check "$post_health_legacy"; then
   printf '%s %s\n' "$TARGET_SHA" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$STATE_FILE"
   printf '%s deploy ok ref=%s sha=%s prev=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$DEPLOY_REF" "$TARGET_SHA" "$PREV_SHA" >> "$HISTORY_FILE"
   log "DEPLOY OK sha=$TARGET_SHA health=$HEALTH_URL"
@@ -415,7 +469,13 @@ if ! rb_choice="$(select_rollback_script)"; then
 fi
 rb_script="${rb_choice%|*}"
 rb_mode="${rb_choice#*|}"
-log "Running rollback script: $rb_script (ROLLBACK_ONLY=$rb_mode)"
+prev_is_legacy=0
+if is_approved_legacy_sha "$PREV_SHA"; then
+  prev_is_legacy=1
+fi
+ROLLBACK_TARGET_SHA="$PREV_SHA"
+ALLOW_LEGACY_ROLLBACK="$prev_is_legacy"
+log "Running rollback script: $rb_script (ROLLBACK_ONLY=$rb_mode, target_sha=$PREV_SHA, legacy_ok=$prev_is_legacy)"
 
 set +e
 run_deploy_script "$rb_script" "$rb_mode"
@@ -425,7 +485,7 @@ set -e
 if [ "$rollback_rc" -ne 0 ]; then
   die "ROLLBACK FAILED: rollback script exited with code $rollback_rc on previous commit $PREV_SHA" 2
 fi
-if ! health_check 1; then
+if ! health_check "$prev_is_legacy"; then
   die "ROLLBACK FAILED: health check still failing after restoring $PREV_SHA" 2
 fi
 
