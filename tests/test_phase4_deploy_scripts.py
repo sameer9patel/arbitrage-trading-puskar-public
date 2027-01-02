@@ -884,6 +884,191 @@ sys.exit(0)
         assert "docker rm -f" not in calls
         assert "docker start cryptoarb2-app-1" in calls
 
+    @pytest.mark.parametrize("stuck_state", ["running", "stopping"])
+    def test_audit_backup_stop_timeout_fails_closed_exit_2(self, tmp_path, stuck_state):
+        import time
+
+        compose, env_file, _ = _make_valid_env(tmp_path)
+        mock_bin = tmp_path / "mock_bin"
+        mock_bin.mkdir(exist_ok=True)
+        log_file = tmp_path / "stop_timeout.log"
+        state_file = tmp_path / "stop_timeout_state.txt"
+        state_file.write_text("running", encoding="utf-8")
+
+        _write_exec(mock_bin / "docker", f"""#!/usr/bin/env python3
+import sys, time
+from pathlib import Path
+LOG = {str(log_file)!r}
+STATE = Path({str(state_file)!r})
+STUCK = {stuck_state!r}
+args = sys.argv[1:]
+with open(LOG, "a", encoding="utf-8") as f:
+    f.write("docker " + " ".join(args) + "\\n")
+if args[0] in ("ps", "volume", "rm", "run"):
+    sys.exit(0)
+if args[0] == "inspect":
+    fmt = args[args.index("--format") + 1] if "--format" in args else ""
+    if "Mounts" in fmt: print("{{}}")
+    elif "Running" in fmt: print("true")
+    elif "Status" in fmt: print(STATE.read_text(encoding="utf-8"))
+    sys.exit(0)
+if args[0] == "stop":
+    STATE.write_text(STUCK, encoding="utf-8")
+    time.sleep(0.3)
+    sys.exit(130)
+if args[0] == "start":
+    sys.exit(0)
+sys.exit(0)
+""")
+        env = _base_deploy_env(tmp_path, compose, env_file, mock_bin)
+        env["BACKUP_STOP_APP"] = "1"
+        env["STOP_TIMEOUT_SEC"] = "1"
+        env["STOP_SETTLE_WAIT"] = "1"
+        proc = subprocess.Popen(
+            ["bash", str(BACKUP_SCRIPT)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(100):
+            if log_file.exists() and "docker stop" in log_file.read_text(encoding="utf-8"):
+                break
+            time.sleep(0.05)
+        proc.send_signal(15)
+        out, err = proc.communicate(timeout=12)
+        combined = out + err
+        assert proc.returncode == 2, f"Expected exit 2 on stop timeout, got {proc.returncode}: {combined}"
+        assert "CRITICAL: Pending docker stop did not settle" in combined
+        assert "Restarted cryptoarb2-app-1" not in combined
+        assert not (tmp_path / "backups" / "LATEST").exists()
+        assert "docker start cryptoarb2-app-1" not in log_file.read_text(encoding="utf-8")
+
+    def test_audit_backup_stop_delayed_over_3s_settles_and_restarts(self, tmp_path):
+        import time
+
+        compose, env_file, _ = _make_valid_env(tmp_path)
+        mock_bin = tmp_path / "mock_bin"
+        mock_bin.mkdir(exist_ok=True)
+        log_file = tmp_path / "stop_delay.log"
+        state_file = tmp_path / "stop_delay_state.txt"
+        state_file.write_text("running", encoding="utf-8")
+
+        _write_exec(mock_bin / "docker", f"""#!/usr/bin/env python3
+import subprocess, sys, time
+from pathlib import Path
+LOG = {str(log_file)!r}
+STATE = Path({str(state_file)!r})
+args = sys.argv[1:]
+with open(LOG, "a", encoding="utf-8") as f:
+    f.write("docker " + " ".join(args) + "\\n")
+if args[0] in ("ps", "volume", "rm", "run"):
+    sys.exit(0)
+if args[0] == "inspect":
+    fmt = args[args.index("--format") + 1] if "--format" in args else ""
+    if "Mounts" in fmt: print("{{}}")
+    elif "Running" in fmt: print("true" if STATE.read_text(encoding="utf-8") == "running" else "false")
+    elif "Status" in fmt: print(STATE.read_text(encoding="utf-8"))
+    sys.exit(0)
+if args[0] == "stop":
+    time.sleep(0.25)
+    # Daemon finishes stop 3.5s AFTER CLI exits non-zero (exceeds old 3s limit!)
+    subprocess.Popen([
+        sys.executable, "-c",
+        f"import time; from pathlib import Path; time.sleep(3.5); Path({str(state_file)!r}).write_text('exited', encoding='utf-8')"
+    ], start_new_session=True)
+    sys.exit(130)
+if args[0] == "start":
+    if STATE.read_text(encoding="utf-8") != "exited":
+        sys.exit(0)
+    STATE.write_text("running", encoding="utf-8")
+    sys.exit(0)
+sys.exit(0)
+""")
+        env = _base_deploy_env(tmp_path, compose, env_file, mock_bin)
+        env["BACKUP_STOP_APP"] = "1"
+        env["STOP_TIMEOUT_SEC"] = "6"  # Default STOP_SETTLE_WAIT becomes 11s
+        proc = subprocess.Popen(
+            ["bash", str(BACKUP_SCRIPT)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(100):
+            if log_file.exists() and "docker stop" in log_file.read_text(encoding="utf-8"):
+                break
+            time.sleep(0.05)
+        proc.send_signal(15)
+        out, err = proc.communicate(timeout=15)
+        combined = out + err
+        assert proc.returncode == 143, f"Expected exit 143 after >3s settle, got {proc.returncode}: {combined}"
+        assert "Restarted cryptoarb2-app-1 (state=running)" in combined
+        assert not (tmp_path / "backups" / "LATEST").exists()
+        assert state_file.read_text(encoding="utf-8") == "running"
+
+    @pytest.mark.parametrize("start_rc,post_start_state,expected_msg", [
+        (1, "exited", "CRITICAL: Failed to restart cryptoarb2-app-1"),
+        (0, "exited", "start returned 0 but state is 'exited'"),
+    ])
+    def test_audit_backup_stop_signal_failed_restart_exits_2(
+        self, tmp_path, start_rc, post_start_state, expected_msg
+    ):
+        import time
+
+        compose, env_file, _ = _make_valid_env(tmp_path)
+        mock_bin = tmp_path / "mock_bin"
+        mock_bin.mkdir(exist_ok=True)
+        log_file = tmp_path / "stop_fail_restart.log"
+        state_file = tmp_path / "stop_fail_restart_state.txt"
+        state_file.write_text("running", encoding="utf-8")
+
+        _write_exec(mock_bin / "docker", f"""#!/usr/bin/env python3
+import sys, time
+from pathlib import Path
+LOG = {str(log_file)!r}
+STATE = Path({str(state_file)!r})
+args = sys.argv[1:]
+with open(LOG, "a", encoding="utf-8") as f:
+    f.write("docker " + " ".join(args) + "\\n")
+if args[0] in ("ps", "volume", "rm", "run"):
+    sys.exit(0)
+if args[0] == "inspect":
+    fmt = args[args.index("--format") + 1] if "--format" in args else ""
+    if "Mounts" in fmt: print("{{}}")
+    elif "Running" in fmt: print("true" if STATE.read_text(encoding="utf-8") == "running" else "false")
+    elif "Status" in fmt: print(STATE.read_text(encoding="utf-8"))
+    sys.exit(0)
+if args[0] == "stop":
+    STATE.write_text("stopping", encoding="utf-8")
+    time.sleep(0.5)
+    STATE.write_text("exited", encoding="utf-8")
+    sys.exit(0)
+if args[0] == "start":
+    STATE.write_text({post_start_state!r}, encoding="utf-8")
+    sys.exit({start_rc})
+sys.exit(0)
+""")
+        env = _base_deploy_env(tmp_path, compose, env_file, mock_bin)
+        env["BACKUP_STOP_APP"] = "1"
+        proc = subprocess.Popen(
+            ["bash", str(BACKUP_SCRIPT)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(100):
+            if log_file.exists() and "docker stop" in log_file.read_text(encoding="utf-8"):
+                break
+            time.sleep(0.05)
+        proc.send_signal(15)
+        out, err = proc.communicate(timeout=8)
+        combined = out + err
+        assert proc.returncode == 2, f"Expected exit 2 on failed restart, got {proc.returncode}: {combined}"
+        assert expected_msg in combined
+        assert not (tmp_path / "backups" / "LATEST").exists()
+
     @pytest.mark.parametrize("meta_mode", ["missing", "empty_sha", "wrong_sha"])
     def test_audit_rollback_mode_fails_closed_on_sha_mismatch(self, tmp_path, meta_mode):
         origin = tmp_path / "origin.git"

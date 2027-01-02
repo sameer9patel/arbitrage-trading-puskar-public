@@ -36,7 +36,7 @@ ALPINE_IMAGE="${ALPINE_IMAGE:-alpine:3.20}"
 BACKUP_STOP_APP="${BACKUP_STOP_APP:-0}"
 
 STOP_TIMEOUT_SEC="${STOP_TIMEOUT_SEC:-20}"
-STOP_SETTLE_WAIT="${STOP_SETTLE_WAIT:-3}"
+STOP_SETTLE_WAIT="${STOP_SETTLE_WAIT:-$(( STOP_TIMEOUT_SEC + 5 ))}"
 
 APP_STOPPED_BY_BACKUP=0
 QUIESCED="false"
@@ -63,9 +63,20 @@ stop_snapshot_helper() {
 }
 
 wait_for_stop_to_settle() {
-  local stop_rc=0
+  local stop_rc=0 stop_deadline settle_deadline state
+  stop_deadline=$(( $(date +%s) + STOP_TIMEOUT_SEC + 5 ))
+
   if [ -n "$STOP_PID" ]; then
     log "Waiting for in-flight docker stop (pid=${STOP_PID}) to finish before restarting ${APP_CONTAINER}..."
+    while kill -0 "$STOP_PID" >/dev/null 2>&1; do
+      if [ "$(date +%s)" -ge "$stop_deadline" ]; then
+        log "CRITICAL: In-flight docker stop (pid=${STOP_PID}) timed out after $((STOP_TIMEOUT_SEC + 5))s — refusing to issue racing docker start. Verify ${APP_CONTAINER} manually!"
+        STOP_PID=""
+        STOP_IN_PROGRESS=0
+        return 1
+      fi
+      sleep 0.25
+    done
     if wait "$STOP_PID" >/dev/null 2>&1; then
       stop_rc=0
     else
@@ -74,26 +85,34 @@ wait_for_stop_to_settle() {
     STOP_PID=""
   fi
 
-  # If the docker stop CLI exited cleanly (0), dockerd has already finished stopping.
+  # If the docker stop CLI exited cleanly (0), dockerd has finished stopping.
   # If the CLI exited non-zero (e.g. killed mid-flight by process-group SIGINT),
-  # wait briefly for any in-flight daemon stop transition to settle before starting.
-  local state settle_deadline stop_deadline
+  # 'running' does NOT prove a pending daemon stop is gone — wait up to the full
+  # STOP_SETTLE_WAIT window (default STOP_TIMEOUT_SEC + 5) and fail closed on timeout.
   state="$(docker inspect --format '{{.State.Status}}' "$APP_CONTAINER" 2>/dev/null || printf 'unknown')"
-  if [ "$stop_rc" -ne 0 ] && [ "$state" = "running" ] && [ "$STOP_SETTLE_WAIT" -gt 0 ]; then
-    settle_deadline=$(( $(date +%s) + STOP_SETTLE_WAIT ))
-    while [ "$state" = "running" ] && [ "$(date +%s)" -lt "$settle_deadline" ]; do
-      sleep 0.25
-      state="$(docker inspect --format '{{.State.Status}}' "$APP_CONTAINER" 2>/dev/null || printf 'unknown')"
-    done
+  if [ "$stop_rc" -ne 0 ] && { [ "$state" = "running" ] || [ "$state" = "stopping" ]; }; then
+    if [ "$STOP_SETTLE_WAIT" -gt 0 ]; then
+      log "docker stop exited ${stop_rc} with state='${state}'; waiting up to ${STOP_SETTLE_WAIT}s for pending stop to settle..."
+      settle_deadline=$(( $(date +%s) + STOP_SETTLE_WAIT ))
+      while { [ "$state" = "running" ] || [ "$state" = "stopping" ]; } && [ "$(date +%s)" -lt "$settle_deadline" ]; do
+        sleep 0.25
+        state="$(docker inspect --format '{{.State.Status}}' "$APP_CONTAINER" 2>/dev/null || printf 'unknown')"
+      done
+    fi
   fi
 
-  # Never race docker start while container is still in 'stopping' state.
-  stop_deadline=$(( $(date +%s) + STOP_TIMEOUT_SEC + 5 ))
+  # Even when stop_rc=0, wait out any lingering 'stopping' transition up to stop_deadline.
   while [ "$state" = "stopping" ] && [ "$(date +%s)" -lt "$stop_deadline" ]; do
     sleep 0.25
     state="$(docker inspect --format '{{.State.Status}}' "$APP_CONTAINER" 2>/dev/null || printf 'unknown')"
   done
+
   STOP_IN_PROGRESS=0
+  if [ "$state" = "stopping" ] || [ "$state" = "unknown" ] || { [ "$stop_rc" -ne 0 ] && [ "$state" = "running" ]; }; then
+    log "CRITICAL: Pending docker stop did not settle (stop_rc=${stop_rc}, state='${state}') — refusing to report clean restart. Verify ${APP_CONTAINER} manually!"
+    return 1
+  fi
+  return 0
 }
 
 cleanup_restart_app() {
@@ -105,7 +124,10 @@ cleanup_restart_app() {
   trap - EXIT INT TERM
 
   if [ "$STOP_IN_PROGRESS" = "1" ]; then
-    wait_for_stop_to_settle
+    if ! wait_for_stop_to_settle; then
+      APP_STOPPED_BY_BACKUP=0
+      rc=2
+    fi
   elif [ "$rc" -ge 128 ]; then
     stop_snapshot_helper
   fi
